@@ -22,6 +22,7 @@ jobs:
           sh install.sh --version "$BLOOD_VERSION"
           rm install.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
       - run: blood check
       - run: blood test
       - run: python3 tools/embed_fonts.py --check

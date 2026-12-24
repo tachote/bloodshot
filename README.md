@@ -187,6 +187,7 @@ blood pkg add github:tachote/bloodshot@v0.1.0 --name flatpng --path pkg/flatpng
 You need [Blood](https://github.com/anomalyco/blood) 0.0.20 and Clang 16 or later.
 
 ```sh
+blood pkg fetch   # once
 blood check
 blood test
 blood build bloodshot.main -o bin/bloodshot
