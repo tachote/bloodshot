@@ -1,0 +1,48 @@
+namespace paint
+
+/// An opaque sRGB color.
+@derive(Copy, Eq, Show)
+pub struct Rgb { pub r: u8, pub g: u8, pub b: u8 }
+
+pub const BLACK: Rgb = Rgb { r: 0, g: 0, b: 0 }
+pub const WHITE: Rgb = Rgb { r: 255, g: 255, b: 255 }
+
+/// `0xRRGGBB` as a color.
+pub fn rgb(hex: u32) -> Rgb {
+    Rgb { r: (hex >> 16).to_u8(), g: (hex >> 8).to_u8(), b: hex.to_u8() }
+}
+
+priv fn mix_channel(a: u8, b: u8, t: f64) -> u8 {
+    std.f64.round(a.to_f64() + (b.to_f64() - a.to_f64()) * t).to_u8()
+}
+
+/// `a` moved toward `b` by `t`, from 0 to 1, in sRGB space.
+pub fn mix(a: Rgb, b: Rgb, t: f64) -> Rgb {
+    let u = std.f64.clamp(t, 0.0, 1.0)
+    Rgb { r: mix_channel(a.r, b.r, u), g: mix_channel(a.g, b.g, u), b: mix_channel(a.b, b.b, u) }
+}
+
+priv fn linear(v: u8) -> f64 {
+    let s = v.to_f64() / 255.0
+    if s <= 0.03928 { s / 12.92 } else { std.f64.pow((s + 0.055) / 1.055, 2.4) }
+}
+
+/// WCAG 2 relative luminance, 0 to 1.
+pub fn luminance(c: Rgb) -> f64 { 0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b) }
+
+/// WCAG 2 contrast ratio, 1 to 21.
+pub fn contrast(a: Rgb, b: Rgb) -> f64 {
+    let la = luminance(a)
+    let lb = luminance(b)
+    (std.f64.max(la, lb) + 0.05) / (std.f64.min(la, lb) + 0.05)
+}
+
+/// `fg`, or `fg` moved toward black or white until it reads on `bg` at WCAG AA (4.5:1).
+pub fn readable(fg: Rgb, bg: Rgb) -> Rgb {
+    let extreme = if contrast(BLACK, bg) > contrast(WHITE, bg) { BLACK } else { WHITE }
+    for i in 0..=20u64 {
+        let c = mix(fg, extreme, i.to_f64() / 20.0)
+        if contrast(c, bg) >= 4.5 { return c }
+    }
+    extreme
+}

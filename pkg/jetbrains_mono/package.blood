@@ -1,0 +1,6 @@
+/// JetBrains Mono in regular, bold and italic, built into the program.
+Package {
+    name: "jetbrains_mono"
+    version: "0.1.0"
+    caps: []
+}

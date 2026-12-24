@@ -1,0 +1,180 @@
+namespace codelex
+
+@derive(Copy, Eq)
+priv enum Engine { Builtin, Table, Toml, Ini, Yaml, Markup, Css, Markdown }
+
+/// What a line can leave open for the next one.
+@derive(Copy, Eq)
+priv enum State {
+    Normal
+    BlockComment
+    /// Inside a string closed by `count` copies of `quote`.
+    Text { quote: u8, count: u64 }
+    /// YAML block scalar: lines indented deeper than `indent` belong to it.
+    Scalar { indent: u64 }
+    /// Inside a markup tag; `embed` is what its body holds.
+    Tag { embed: Embed }
+    /// The body of a `<script>` or `<style>`.
+    Body { embed: Embed }
+    /// A Markdown code fence.
+    Fence
+}
+
+@derive(Copy, Eq)
+priv enum Embed { None, Script, Style }
+
+/// Highlights one text, line by line and in order: it carries strings and comments across lines.
+pub struct Highlighter {
+    priv engine: Engine
+    priv rules: Rules
+    priv inner: syntax.Lexer
+    priv state: State
+    priv depth: u64
+}
+
+/// The canonical name of language `name` (a name, an alias or a file extension), or `.None` when it
+/// is not known.
+pub fn resolve(name: str) -> Option<str> {
+    let n = name.trim().ascii_lower_str()
+    for row in ALIASES {
+        for alias in row.split(" ") {
+            if alias == n { return .Some(row.split(" ")[0].clone()) }
+        }
+    }
+    .None
+}
+
+/// Every canonical language name.
+pub fn languages() -> Vec<str> { [row.split(" ")[0].clone() for row in ALIASES] }
+
+/// The language a file name says it holds.
+pub fn from_path(path: str) -> Option<str> {
+    let lower = path.ascii_lower_str().replace("\\", "/")
+    let parts = lower.split("/")
+    let base = parts[parts.len() - 1].clone()
+    if base.starts_with("dockerfile") || base == "containerfile" { return .Some("dockerfile") }
+    if base == "makefile" || base == "gnumakefile" { return .Some("makefile") }
+    if base == "justfile" { return .Some("just") }
+    if base == "cmakelists.txt" { return .Some("cmake") }
+    if base == "nginx.conf" { return .Some("nginx") }
+    if base == ".vimrc" || base == "_vimrc" { return .Some("vim") }
+    if base == "build" || base == "workspace" || base == "tiltfile" || base == "sconstruct" { return .Some("python") }
+    if base == "gemfile" || base == "rakefile" || base == "vagrantfile" { return .Some("ruby") }
+    if base == "jenkinsfile" { return .Some("groovy") }
+    if base.starts_with(".env") || base == ".npmrc" || base == ".editorconfig" { return .Some("ini") }
+    if base == ".bashrc" || base == ".zshrc" || base == ".profile" || base == ".bash_profile" || base == ".zprofile" || base == ".zshenv" || base == "pkgbuild" { return .Some("shell") }
+    if base == "cargo.lock" || base == "poetry.lock" { return .Some("toml") }
+    let dots = base.split(".")
+    if dots.len() < 2 { return .None }
+    resolve(dots[dots.len() - 1])
+}
+
+/// The language a `#!` first line names.
+pub fn from_shebang(first_line: str) -> Option<str> {
+    if !first_line.starts_with("#!") { return .None }
+    let words = first_line.replace("/", " ").split(" ")
+    let found: Option<str> = .None
+    for w in words {
+        let bare = if w.starts_with("python") { "python" } else if w == "node" || w == "bun" || w == "deno" { "javascript" } else { w.clone() }
+        // `sh` and `r` are also words of ordinary paths, so the last match wins.
+        if bare.len() > 1 && resolve(bare) is .Some(l) { found = .Some(l.clone()) }
+    }
+    move found
+}
+
+/// Starts a text in `language`, a name `resolve` returns. An unknown name highlights nothing.
+pub fn Highlighter.new(language: str) -> Highlighter {
+    let engine: Engine = match language {
+        "toml" => .Toml,
+        "ini" => .Ini,
+        "yaml" => .Yaml,
+        "html" | "xml" => .Markup,
+        "css" => .Css,
+        "markdown" => .Markdown,
+        _ => if has_rules(language) { .Table } else { .Builtin },
+    }
+    Highlighter { engine, rules: rules_for(language), inner: syntax.start(language), state: .Normal, depth: 0 }
+}
+
+/// Appends the spans of `line`, in order and without overlaps, to `out`. Bytes no span covers are
+/// plain text.
+pub fn Highlighter.line(mut h: Highlighter, line: str, mut out: Vec<syntax.Span>) {
+    match h.engine {
+        .Builtin => syntax.lex_line(mut h.inner, line, mut out),
+        .Table => h.state = table_line(h.rules, h.state, line, 0, mut out),
+        .Toml => h.state = toml_line(h.rules, h.state, line, mut out),
+        .Ini => ini_line(line, mut out),
+        .Yaml => h.state = yaml_line(h.state, line, mut out),
+        .Markup => markup_line(mut h, line, mut out),
+        .Css => css_line(mut h, line, 0, line.len(), mut out),
+        .Markdown => markdown_line(mut h, line, mut out),
+    }
+}
+
+priv fn emit(mut out: Vec<syntax.Span>, start: u64, end: u64, tone: syntax.Tone) {
+    if end > start { out.push(syntax.Span { start, end, tone }) }
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn is_upper(c: u8) -> bool { c >= 'A' && c <= 'Z' }
+priv fn is_lower(c: u8) -> bool { c >= 'a' && c <= 'z' }
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' }
+priv fn is_word(c: u8) -> bool { is_digit(c) || is_upper(c) || is_lower(c) || c == '_' || c >= 128 }
+
+priv fn skip_space(d: [u8], from: u64) -> u64 {
+    let i = from
+    while i < d.len() && is_space(d[i]) { i += 1 }
+    i
+}
+
+priv fn word_end(d: [u8], from: u64) -> u64 {
+    let i = from
+    while i < d.len() && is_word(d[i]) { i += 1 }
+    i
+}
+
+priv fn starts_at(d: [u8], at: u64, what: str) -> bool {
+    let w: [u8] = what
+    w.len() > 0 && at + w.len() <= d.len() && d[at..at + w.len()].eq(w)
+}
+
+/// Where `what` starts at or after `from`, or the end of the line.
+priv fn find_at(d: [u8], from: u64, what: str) -> u64 {
+    let i = from
+    while i < d.len() {
+        if starts_at(d, i, what) { return i }
+        i += 1
+    }
+    d.len()
+}
+
+/// The end of a number that starts at `from`: digits, separators, suffixes, a fraction and an exponent.
+priv fn number_end(d: [u8], from: u64) -> u64 {
+    let i = from
+    while i < d.len() {
+        let c = d[i]
+        let fraction = c == '.' && i + 1 < d.len() && is_digit(d[i + 1])
+        let sign = (c == '+' || c == '-') && i > from && (d[i - 1] == 'e' || d[i - 1] == 'E') && !starts_at(d, from, "0x")
+        if !(is_word(c) || fraction || sign) { break }
+        i += 1
+    }
+    i
+}
+
+/// The end of a string whose body starts at `from`, past its closing `count` quotes, and whether it closed.
+priv fn text_end(d: [u8], from: u64, quote: u8, count: u64, escapes: bool) -> (u64, bool) {
+    let i = from
+    while i < d.len() {
+        if escapes && d[i] == '\\' {
+            i += 2
+            continue
+        }
+        if d[i] == quote {
+            let run: u64 = 0
+            while run < count && i + run < d.len() && d[i + run] == quote { run += 1 }
+            if run == count { return (i + count, true) }
+        }
+        i += 1
+    }
+    (d.len(), false)
+}

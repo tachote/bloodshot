@@ -1,0 +1,87 @@
+namespace flatwebp
+
+/// Encodes `px` in bands of `band` rows, or whole when it is 0, and reads it back.
+fn round_trips(px: [u32], width: u64, band: u64, alpha: bool) -> bool fails { image.Error } {
+    let height = px.len / width
+    if band == 0 { return reads_as(encode(width, height, px), px, width, alpha)? }
+    let e = if alpha { Encoder.with_alpha(width, height) } else { Encoder.new(width, height) }
+    let y: u64 = 0
+    while y < height {
+        let to = std.num.min(y + band, height)
+        let part: Vec<u32> = []
+        for x in 0..width { part.push(if y == 0 { 0xabcdef } else { px[(y - 1) * width + x] }) }
+        for i in y * width..to * width { part.push(px[i]) }
+        e.rows(part)
+        y = to
+    }
+    reads_as(e.finish(), px, width, alpha)?
+}
+
+fn reads_as(file: [u8], px: [u32], width: u64, alpha: bool) -> bool fails { image.Error } {
+    let back = image.decode(file, image.Caps.default())?
+    if back.w.to_u64() != width || back.pixels.len() != px.len * 4 { return false }
+    for i in 0..px.len {
+        let p = if alpha { px[i] } else { px[i] | 0xff00_0000 }
+        for k in 0..4u64 {
+            if back.pixels[i * 4 + k] != ((p >> (k.to_u32() * 8)) & 255).to_u8() { return false }
+        }
+    }
+    true
+}
+
+/// Pixels from a small palette (`colors` > 0) or any color, with runs up to `run` long.
+@overflow(wrap)
+fn noise(n: u64, colors: u32, run: u32, seed: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let s = seed
+    while out.len() < n {
+        s = s * 1664525 + 1013904223
+        let c = if colors > 0 { ((s >> 8) % colors) * 0x3b1d57 & 0xffffff } else { s >> 8 }
+        for _ in 0..1 + (s >> 4) % run {
+            if out.len() < n { out.push(c) }
+        }
+    }
+    move out
+}
+
+test "every size survives the round trip" {
+    for w in [1u64, 2, 3, 4, 5, 8, 9, 85, 300] {
+        for h in [1u64, 2, 9] {
+            for band in [0u64, 1, 7] {
+                assert round_trips(noise(w * h, 5, 6, 7), w, band, false)?
+                assert round_trips(noise(w * h, 0, 1, 9), w, band, false)?
+            }
+        }
+    }
+}
+
+test "flat pictures, repeated rows and long matches survive" {
+    assert round_trips(Vec.filled(300 * 400, 0x1e1e1eu32), 300, 0, false)?
+    let row = noise(500, 9, 12, 3)
+    let px: Vec<u32> = []
+    for y in 0..200u64 {
+        // Some rows repeat, some move sideways.
+        for x in 0..500u64 { px.push(row[(x + (y / 5) * 3) % 500]) }
+    }
+    for band in [0u64, 13] { assert round_trips(px, 500, band, false)? }
+}
+
+test "matches never reach rows that were let go" {
+    // More pixels than the encoder keeps, and the rows of the start come back at the end.
+    let px = noise(3000 * 350, 6, 400, 5)
+    for x in 0..3000 * 20u64 { px[3000 * 330 + x] = px[x] }
+    assert round_trips(px, 3000, 40, false)?
+}
+
+test "alpha survives the round trip" {
+    for w in [1u64, 2, 3, 7, 90] {
+        for run in [1u32, 6, 40] {
+            let px = [if v & 7 == 0 { 0 } else { v ^ ((v & 0xff) << 24) } for v in noise(w * 9, 6, run, 5)]
+            for band in [1u64, 4] { assert round_trips(px, w, band, true)? }
+        }
+    }
+}
+
+test "a flat picture takes a few bytes" {
+    assert encode(1000, 1000, Vec.filled(1_000_000, 0x336699u32)).len() < 500
+}

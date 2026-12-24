@@ -1,0 +1,29 @@
+namespace huffman
+
+/// Writes bits, lowest first: the first bit goes in the lowest free position.
+pub struct BitWriter { pub out: Vec<u8>, priv acc: u64, priv used: u64 }
+
+/// Goes on writing after `out`.
+pub fn BitWriter.after(move out: Vec<u8>) -> BitWriter { BitWriter { out: move out, acc: 0, used: 0 } }
+
+/// Appends the low `n` bits of `v`, at most 32.
+@inline
+@overflow(wrap)
+pub fn BitWriter.put(mut w: BitWriter, v: u64, n: u64) {
+    w.acc = w.acc | (v << w.used)
+    w.used += n
+    if w.used >= 32 {
+        w.out.push_u32_le(w.acc.to_u32())
+        w.acc = w.acc >> 32
+        w.used -= 32
+    }
+}
+
+/// Pads the last byte with zeros.
+pub fn BitWriter.align(mut w: BitWriter) {
+    while w.used > 0 {
+        w.out.push((w.acc & 255).to_u8())
+        w.acc = w.acc >> 8
+        w.used = if w.used > 8 { w.used - 8 } else { 0 }
+    }
+}

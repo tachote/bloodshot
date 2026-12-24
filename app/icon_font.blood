@@ -1,0 +1,10 @@
+namespace bloodshot
+
+/// The font with the file-type icons: a subset of Symbols Nerd Font Mono.
+fn icon_font() -> truetype.Font fails { Failure } {
+    try {
+        let packed: Vec<u8> = std.enc.base64_decode_vec(ICONS, .Standard)?
+        let ttf: Vec<u8> = std.compress.deflate.inflate_raw(packed, ICONS_SIZE)?
+        truetype.Font.parse(move ttf)?
+    } catch { _ => fail broken("the embedded icon font does not parse") }
+}

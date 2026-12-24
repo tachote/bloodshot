@@ -1,0 +1,382 @@
+namespace truetype
+
+/// What is needed to run the Type 2 charstrings of a `CFF ` table.
+priv struct Cff {
+    glyphs: Index
+    shared: Index
+    /// The local subroutines of each font dictionary. Fonts that are not CID-keyed have one.
+    local: Vec<Index>
+    /// Where the glyph-to-dictionary table starts, or 0.
+    select: u64
+}
+
+/// A CFF INDEX: `count` objects, whose offsets start at `offsets` and are `size` bytes wide.
+@derive(Copy)
+priv struct Index { count: u64, offsets: u64, size: u64, end: u64 }
+
+priv const NO_INDEX: Index = Index { count: 0, offsets: 0, size: 1, end: 0 }
+
+/// Deepest nesting of subroutine calls that is followed.
+priv const MAX_CALLS: u64 = 10
+/// More operands than the format allows.
+priv const MAX_STACK: u64 = 513
+
+priv fn uint_at(d: [u8], at: u64, size: u64) -> u64 fails { Error } {
+    let v: u64 = 0
+    for i in 0..size { v = (v << 8) | u8_at(d, at + i)? }
+    v
+}
+
+priv fn index_at(d: [u8], at: u64) -> Index fails { Error } {
+    let count = u16_at(d, at)?
+    if count == 0 { return Index { count: 0, offsets: at, size: 1, end: at + 2 } }
+    let size = u8_at(d, at + 2)?
+    if size == 0 || size > 4 { fail Error.Truncated }
+    let offsets = at + 3
+    let end = offsets + (count + 1) * size - 1 + uint_at(d, offsets + count * size, size)?
+    if end > d.len() { fail Error.Truncated }
+    Index { count, offsets, size, end }
+}
+
+/// Where object `i` starts and ends.
+priv fn Index.object(x: Index, d: [u8], i: u64) -> (u64, u64) fails { Error } {
+    if i >= x.count { fail Error.Truncated }
+    let base = x.offsets + (x.count + 1) * x.size - 1
+    let from = base + uint_at(d, x.offsets + i * x.size, x.size)?
+    let to = base + uint_at(d, x.offsets + (i + 1) * x.size, x.size)?
+    if from > to || to > x.end { fail Error.Truncated }
+    (from, to)
+}
+
+/// The operands of operator `want` in the dictionary at `from..to`. Two-byte operators are `1200 + n`.
+priv fn dict_entry(d: [u8], from: u64, to: u64, want: u64) -> Vec<i64> fails { Error } {
+    let args: Vec<i64> = []
+    let at = from
+    while at < to {
+        let b = u8_at(d, at)?
+        at += 1
+        if b <= 21 {
+            let op = b
+            if b == 12 {
+                op = 1200 + u8_at(d, at)?
+                at += 1
+            }
+            if op == want { return move args }
+            args.clear()
+        } else if b == 28 {
+            args.push(i16_at(d, at)?)
+            at += 2
+        } else if b == 29 {
+            let v = u32_at(d, at)?.to_i64()
+            args.push(if v >= 0x8000_0000 { v - 0x1_0000_0000 } else { v })
+            at += 4
+        } else if b == 30 {
+            // A real number: none of the entries read here is one.
+            while u8_at(d, at)? & 15 != 15 { at += 1 }
+            at += 1
+            args.push(0)
+        } else if b <= 246 {
+            args.push(b.to_i64() - 139)
+        } else {
+            let low = u8_at(d, at)?.to_i64()
+            at += 1
+            args.push(if b <= 250 { (b.to_i64() - 247) * 256 + low + 108 } else { 0 - (b.to_i64() - 251) * 256 - low - 108 })
+        }
+    }
+    []
+}
+
+priv fn offset_of(args: [i64], i: u64) -> u64 fails { Error } {
+    if i >= args.len() || args[i] < 0 { fail Error.Truncated }
+    args[i].to_u64()
+}
+
+/// The local subroutines named by the dictionary at `from..to`.
+priv fn local_subroutines(d: [u8], cff: u64, from: u64, to: u64) -> Index fails { Error } {
+    let place = dict_entry(d, from, to, 18)?
+    if place.len() < 2 { return NO_INDEX }
+    let size = offset_of(place, 0)?
+    let at = cff + offset_of(place, 1)?
+    let subrs = dict_entry(d, at, at + size, 19)?
+    if subrs.len() == 0 { return NO_INDEX }
+    index_at(d, at + offset_of(subrs, 0)?)?
+}
+
+fn Cff.parse(d: [u8], at: u64) -> Cff fails { Error } {
+    let names = index_at(d, at + u8_at(d, at + 2)?)?
+    let tops = index_at(d, names.end)?
+    let strings = index_at(d, tops.end)?
+    let shared = index_at(d, strings.end)?
+    let (from, to) = tops.object(d, 0)?
+    let glyphs = index_at(d, at + offset_of(dict_entry(d, from, to, 17)?, 0)?)?
+    let fonts = dict_entry(d, from, to, 1236)?
+    if fonts.len() == 0 { return Cff { glyphs, shared, local: [local_subroutines(d, at, from, to)?], select: 0 } }
+    let dicts = index_at(d, at + offset_of(fonts, 0)?)?
+    let local: Vec<Index> = []
+    for i in 0..dicts.count {
+        let (a, b) = dicts.object(d, i)?
+        local.push(local_subroutines(d, at, a, b)?)
+    }
+    Cff { glyphs, shared, local: move local, select: at + offset_of(dict_entry(d, from, to, 1237)?, 0)? }
+}
+
+/// Which of `local` glyph `gid` uses.
+priv fn Cff.dictionary(c: Cff, d: [u8], gid: u64) -> u64 fails { Error } {
+    if c.select == 0 { return 0 }
+    if u8_at(d, c.select)? == 0 { return u8_at(d, c.select + 1 + gid)? }
+    let ranges = u16_at(d, c.select + 1)?
+    let found: u64 = 0
+    for i in 0..ranges {
+        let at = c.select + 3 + i * 3
+        if u16_at(d, at)? > gid { break }
+        found = u8_at(d, at + 2)?
+    }
+    found
+}
+
+/// A pen that runs a charstring.
+priv struct Type2 {
+    stack: Vec<f64>
+    x: f64
+    y: f64
+    /// Where the open contour began.
+    x0: f64
+    y0: f64
+    stems: u64
+    done: bool
+    out: Vec<Segment>
+}
+
+priv fn Type2.line(mut t: Type2, dx: f64, dy: f64) {
+    let x = t.x + dx
+    let y = t.y + dy
+    if dx != 0.0 || dy != 0.0 { t.out.push(Segment { x0: t.x, y0: t.y, cx: x, cy: y, x1: x, y1: y }) }
+    t.x = x
+    t.y = y
+}
+
+/// A cubic, as three quadratics: at any size a glyph is drawn the difference is far below a pixel.
+priv fn Type2.curve(mut t: Type2, dx1: f64, dy1: f64, dx2: f64, dy2: f64, dx3: f64, dy3: f64) {
+    let ax = t.x + dx1
+    let ay = t.y + dy1
+    let bx = ax + dx2
+    let by = ay + dy2
+    let ex = bx + dx3
+    let ey = by + dy3
+    let px = t.x
+    let py = t.y
+    // Slope at the start of each piece, scaled to the whole curve.
+    let sx = (ax - px) * 3.0
+    let sy = (ay - py) * 3.0
+    let fx = t.x
+    let fy = t.y
+    for i in 1..=3u64 {
+        let u = i.to_f64() / 3.0
+        let v = 1.0 - u
+        let qx = v * v * v * px + 3.0 * v * v * u * ax + 3.0 * v * u * u * bx + u * u * u * ex
+        let qy = v * v * v * py + 3.0 * v * v * u * ay + 3.0 * v * u * u * by + u * u * u * ey
+        let nx = 3.0 * (v * v * (ax - px) + 2.0 * v * u * (bx - ax) + u * u * (ex - bx))
+        let ny = 3.0 * (v * v * (ay - py) + 2.0 * v * u * (by - ay) + u * u * (ey - by))
+        // The cubic piece has its handles a ninth of these slopes away; this is the control halfway.
+        let cx = (fx + qx) / 2.0 + (sx - nx) / 12.0
+        let cy = (fy + qy) / 2.0 + (sy - ny) / 12.0
+        t.out.push(Segment { x0: fx, y0: fy, cx, cy, x1: qx, y1: qy })
+        fx = qx
+        fy = qy
+        sx = nx
+        sy = ny
+    }
+    t.x = ex
+    t.y = ey
+}
+
+/// Closes the contour. The next move still counts from where the pen was, not from where this ends.
+priv fn Type2.close(mut t: Type2) {
+    let x = t.x
+    let y = t.y
+    t.line(t.x0 - x, t.y0 - y)
+    t.x = x
+    t.y = y
+}
+
+priv fn Type2.move_to(mut t: Type2, dx: f64, dy: f64) {
+    t.close()
+    t.x += dx
+    t.y += dy
+    t.x0 = t.x
+    t.y0 = t.y
+}
+
+/// Curves that start along one axis and end along the other, turn after turn.
+priv fn Type2.turns(mut t: Type2, from_horizontal: bool) {
+    let s = t.stack.clone()
+    let n = s.len()
+    let i: u64 = 0
+    let flat = from_horizontal
+    while i + 4 <= n {
+        let last = if n - i == 5 { s[i + 4] } else { 0.0 }
+        if flat { t.curve(s[i], 0.0, s[i + 1], s[i + 2], last, s[i + 3]) } else { t.curve(0.0, s[i], s[i + 1], s[i + 2], s[i + 3], last) }
+        flat = !flat
+        i += 4
+    }
+}
+
+fn Font.cff_outline(f: Font, c: Cff, gid: u64) -> Vec<Segment> fails { Error } {
+    let (from, to) = c.glyphs.object(f.data, gid)?
+    let fd = c.dictionary(f.data, gid)?
+    let local = if fd < c.local.len() { c.local[fd] } else { NO_INDEX }
+    let t = Type2 { stack: [], x: 0.0, y: 0.0, x0: 0.0, y0: 0.0, stems: 0, done: false, out: [] }
+    run(f.data, from, to, local, c.shared, 0, mut t)?
+    t.close()
+    move t.out
+}
+
+/// Subroutine numbers are stored less this much, so that the common ones are short.
+priv fn bias(x: Index) -> i64 { if x.count < 1240 { 107 } else if x.count < 33900 { 1131 } else { 32768 } }
+
+priv fn run(d: [u8], from: u64, to: u64, local: Index, shared: Index, depth: u64, mut t: Type2) fails { Error } {
+    if depth > MAX_CALLS { fail Error.TooDeep }
+    let at = from
+    while at < to && !t.done {
+        let b = u8_at(d, at)?
+        at += 1
+        if b >= 32 || b == 28 {
+            if t.stack.len() >= MAX_STACK { fail Error.Truncated }
+            if b == 28 {
+                t.stack.push(i16_at(d, at)?.to_f64())
+                at += 2
+            } else if b <= 246 {
+                t.stack.push(b.to_f64() - 139.0)
+            } else if b == 255 {
+                t.stack.push(i16_at(d, at)?.to_f64() + u16_at(d, at + 2)?.to_f64() / 65536.0)
+                at += 4
+            } else {
+                let low = u8_at(d, at)?.to_f64()
+                at += 1
+                t.stack.push(if b <= 250 { (b.to_f64() - 247.0) * 256.0 + low + 108.0 } else { 0.0 - (b.to_f64() - 251.0) * 256.0 - low - 108.0 })
+            }
+            continue
+        }
+        let n = t.stack.len()
+        if b == 10 || b == 29 {
+            if n == 0 { fail Error.Truncated }
+            let x = if b == 10 { local } else { shared }
+            let i = t.stack[n - 1].to_i64() + bias(x)
+            t.stack.truncate(n - 1)
+            if i < 0 { fail Error.Truncated }
+            let (a, z) = x.object(d, i.to_u64())?
+            run(d, a, z, local, shared, depth + 1, mut t)?
+            continue
+        }
+        if b == 11 { return }
+        match b {
+            1 | 3 | 18 | 23 => t.stems += n / 2,
+            19 | 20 => {
+                t.stems += n / 2
+                at += (t.stems + 7) / 8
+            }
+            // The glyph's width may come before the operands of the first operator, so moves count from the end.
+            21 => {
+                if n < 2 { fail Error.Truncated }
+                t.move_to(t.stack[n - 2], t.stack[n - 1])
+            }
+            22 => {
+                if n < 1 { fail Error.Truncated }
+                t.move_to(t.stack[n - 1], 0.0)
+            }
+            4 => {
+                if n < 1 { fail Error.Truncated }
+                t.move_to(0.0, t.stack[n - 1])
+            }
+            14 => t.done = true,
+            12 => {
+                let op = u8_at(d, at)?
+                at += 1
+                flex(op, mut t)?
+            }
+            _ => draw(b, mut t),
+        }
+        t.stack.clear()
+    }
+}
+
+/// The operators that draw lines and curves. Operands left over by a damaged font are ignored.
+priv fn draw(op: u64, mut t: Type2) {
+    let s = t.stack.clone()
+    let n = s.len()
+    let i: u64 = 0
+    match op {
+        5 => while i + 2 <= n {
+            t.line(s[i], s[i + 1])
+            i += 2
+        },
+        6 | 7 => while i < n {
+            if (op == 6) == (i % 2 == 0) { t.line(s[i], 0.0) } else { t.line(0.0, s[i]) }
+            i += 1
+        },
+        8 | 24 => {
+            while i + 6 <= n {
+                t.curve(s[i], s[i + 1], s[i + 2], s[i + 3], s[i + 4], s[i + 5])
+                i += 6
+            }
+            if op == 24 && i + 2 <= n { t.line(s[i], s[i + 1]) }
+        }
+        25 => {
+            while i + 8 <= n {
+                t.line(s[i], s[i + 1])
+                i += 2
+            }
+            if i + 6 <= n { t.curve(s[i], s[i + 1], s[i + 2], s[i + 3], s[i + 4], s[i + 5]) }
+        }
+        26 | 27 => {
+            let side = 0.0
+            if n % 4 == 1 {
+                side = s[0]
+                i = 1
+            }
+            while i + 4 <= n {
+                if op == 26 { t.curve(side, s[i], s[i + 1], s[i + 2], 0.0, s[i + 3]) } else { t.curve(s[i], side, s[i + 1], s[i + 2], s[i + 3], 0.0) }
+                side = 0.0
+                i += 4
+            }
+        }
+        30 => t.turns(false),
+        31 => t.turns(true),
+        _ => (),
+    }
+}
+
+/// Two curves that a renderer with hinting may flatten.
+priv fn flex(op: u64, mut t: Type2) fails { Error } {
+    let s = t.stack.clone()
+    let need: u64 = match op {
+        34 => 7,
+        35 => 12,
+        36 => 9,
+        37 => 11,
+        // Arithmetic operators, which no released font uses.
+        _ => return,
+    }
+    if s.len() < need { fail Error.Truncated }
+    match op {
+        34 => {
+            t.curve(s[0], 0.0, s[1], s[2], s[3], 0.0)
+            t.curve(s[4], 0.0, s[5], 0.0 - s[2], s[6], 0.0)
+        }
+        35 => {
+            t.curve(s[0], s[1], s[2], s[3], s[4], s[5])
+            t.curve(s[6], s[7], s[8], s[9], s[10], s[11])
+        }
+        36 => {
+            t.curve(s[0], s[1], s[2], s[3], s[4], 0.0)
+            t.curve(s[5], 0.0, s[6], s[7], s[8], 0.0 - s[1] - s[3] - s[7])
+        }
+        _ => {
+            let dx = s[0] + s[2] + s[4] + s[6] + s[8]
+            let dy = s[1] + s[3] + s[5] + s[7] + s[9]
+            let wide = std.f64.abs(dx) > std.f64.abs(dy)
+            t.curve(s[0], s[1], s[2], s[3], s[4], s[5])
+            t.curve(s[6], s[7], s[8], s[9], if wide { s[10] } else { 0.0 - dx }, if wide { 0.0 - dy } else { s[10] })
+        }
+    }
+}

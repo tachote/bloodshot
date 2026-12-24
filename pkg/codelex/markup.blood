@@ -1,0 +1,243 @@
+namespace codelex
+
+/// HTML, XML and single-file components. The bodies of `<script>` and `<style>` get their own lexer.
+priv fn markup_line(mut h: Highlighter, line: str, mut out: Vec<syntax.Span>) {
+    let d: [u8] = line
+    let n = d.len()
+    let at: u64 = 0
+    while at < n {
+        match h.state {
+            .BlockComment => {
+                let end = find_at(d, at, "-->")
+                let stop = if end < n { end + 3 } else { n }
+                emit(mut out, at, stop, .Comment)
+                if end < n { h.state = .Normal }
+                at = stop
+            }
+            .Text { quote, .. } => {
+                let (end, closed) = text_end(d, at, quote, 1, false)
+                emit(mut out, at, end, .StringLit)
+                // The quote belonged to a tag of ordinary content: scripts keep attributes on a line.
+                if closed { h.state = .Tag { embed: .None } }
+                at = end
+            }
+            .Tag(embed) => at = tag_part(mut h, embed, line, at, mut out),
+            .Body(embed) => {
+                let close = if embed is .Script { "</script" } else { "</style" }
+                let end = find_at(d, at, close)
+                embedded(mut h, embed, line, at, end, mut out)
+                if end < n {
+                    h.state = .Normal
+                    at = open_tag(mut h, line, end, mut out)
+                } else {
+                    at = n
+                }
+            }
+            _ => {
+                if starts_at(d, at, "<!--") {
+                    h.state = .BlockComment
+                    continue
+                }
+                let opens = d[at] == '<' && at + 1 < n && (is_word(d[at + 1]) || holds("/!?", d[at + 1]))
+                if opens {
+                    at = open_tag(mut h, line, at, mut out)
+                } else if d[at] == '&' && word_end(d, at + 1) > at + 1 && starts_at(d, word_end(d, at + 1), ";") {
+                    let end = word_end(d, at + 1) + 1
+                    emit(mut out, at, end, .Constant)
+                    at = end
+                } else {
+                    at += 1
+                }
+            }
+        }
+    }
+}
+
+/// `<name`, `</name`, `<!name` or `<?name`.
+priv fn open_tag(mut h: Highlighter, line: str, from: u64, mut out: Vec<syntax.Span>) -> u64 {
+    let d: [u8] = line
+    let at = from + 1
+    let closing = at < d.len() && d[at] == '/'
+    while at < d.len() && holds("/!?", d[at]) { at += 1 }
+    emit(mut out, from, at, .Punctuation)
+    let end = at
+    while end < d.len() && (is_word(d[end]) || holds("-:.", d[end])) { end += 1 }
+    emit(mut out, at, end, .Keyword)
+    let name = line[at..end].clone().ascii_lower_str()
+    let embed: Embed = if closing { .None } else if name == "script" { .Script } else if name == "style" { .Style } else { .None }
+    h.state = .Tag { embed }
+    end
+}
+
+/// One attribute, value or bracket inside a tag.
+priv fn tag_part(mut h: Highlighter, embed: Embed, line: str, at: u64, mut out: Vec<syntax.Span>) -> u64 {
+    let d: [u8] = line
+    let c = d[at]
+    if is_space(c) { return skip_space(d, at) }
+    if c == '>' {
+        emit(mut out, at, at + 1, .Punctuation)
+        let self_closed = at > 0 && d[at - 1] == '/'
+        h.state = if embed is .None || self_closed { .Normal } else { .Body { embed } }
+        if embed is .Script { h.inner = syntax.start("typescript") }
+        h.depth = 0
+        return at + 1
+    }
+    if c == '"' || c == '\'' {
+        let (end, closed) = text_end(d, at + 1, c, 1, false)
+        emit(mut out, at, end, .StringLit)
+        if !closed { h.state = .Text { quote: c, count: 1 } }
+        return end
+    }
+    if holds("=/?", c) {
+        emit(mut out, at, at + 1, .Punctuation)
+        return at + 1
+    }
+    let end = at
+    while end < d.len() && !is_space(d[end]) && !holds("=>\"'/?", d[end]) { end += 1 }
+    let stop = std.num.max(end, at + 1)
+    emit(mut out, at, stop, if at > 0 && d[at - 1] == '=' { .StringLit } else { .Property })
+    stop
+}
+
+priv fn embedded(mut h: Highlighter, embed: Embed, line: str, from: u64, to: u64, mut out: Vec<syntax.Span>) {
+    if from >= to { return }
+    if embed is .Style { return css_line(mut h, line, from, to, mut out) }
+    let inner: Vec<syntax.Span> = []
+    syntax.lex_line(mut h.inner, line[from..to], mut inner)
+    for s in inner { emit(mut out, s.start + from, s.end + from, s.tone) }
+}
+
+/// CSS, SCSS and Less. `h.depth` counts open braces.
+priv fn css_line(mut h: Highlighter, line: str, from: u64, to: u64, mut out: Vec<syntax.Span>) {
+    let d: [u8] = line[0..to]
+    let at = from
+    // Inside `<style>` the state holds the tag, so an open comment is tracked by the brace depth's top bit.
+    if h.depth >= CSS_COMMENT {
+        let end = find_at(d, at, "*/")
+        if end == to { return emit(mut out, at, to, .Comment) }
+        emit(mut out, at, end + 2, .Comment)
+        at = end + 2
+        h.depth -= CSS_COMMENT
+    }
+    let in_value = false
+    while at < to {
+        let c = d[at]
+        if is_space(c) {
+            at += 1
+            continue
+        }
+        if starts_at(d, at, "/*") {
+            let end = find_at(d, at + 2, "*/")
+            if end == to {
+                emit(mut out, at, to, .Comment)
+                h.depth += CSS_COMMENT
+                return
+            }
+            emit(mut out, at, end + 2, .Comment)
+            at = end + 2
+            continue
+        }
+        if starts_at(d, at, "//") && !(at > 0 && d[at - 1] == ':') { return emit(mut out, at, to, .Comment) }
+        if c == '"' || c == '\'' {
+            let (end, _) = text_end(d, at + 1, c, 1, true)
+            emit(mut out, at, end, .StringLit)
+            at = end
+            continue
+        }
+        if c == '{' || c == '}' || c == ';' {
+            if c == '{' { h.depth += 1 }
+            if c == '}' && h.depth > 0 { h.depth -= 1 }
+            in_value = false
+            emit(mut out, at, at + 1, .Punctuation)
+            at += 1
+            continue
+        }
+        let end = at + 1
+        while end < to && (is_word(d[end]) || d[end] == '-' || d[end] == '%' || (d[end] == '.' && end + 1 < to && is_digit(d[end + 1]) && is_digit(d[end - 1]))) { end += 1 }
+        let sigil = c == '.' || c == '#' || c == '@' || c == '$'
+        if !(is_word(c) || c == '-' || (sigil && end > at + 1)) {
+            emit(mut out, at, at + 1, if holds("(),:[]", c) { .Punctuation } else { .Operator })
+            at += 1
+            continue
+        }
+        let tone: syntax.Tone = if c == '@' {
+            .Keyword
+        } else if c == '$' || starts_at(d, at, "--") {
+            .Variable
+        } else if is_digit(c) || (c == '-' && end > at + 1 && is_digit(d[at + 1])) || (c == '#' && in_value) || (c == '.' && is_digit(d[at + 1])) {
+            .Number
+        } else if in_value {
+            if starts_at(d, end, "(") { .Function } else { .StringLit }
+        } else if css_property(d, end, to, h.depth) {
+            .Property
+        } else if c == '.' || c == '#' {
+            .Type
+        } else if at > 0 && d[at - 1] == ':' {
+            .Function
+        } else {
+            .Keyword
+        }
+        emit(mut out, at, end, tone)
+        at = end
+        let colon = skip_space(d, at)
+        if css_property(d, end, to, h.depth) || (c == '$' && starts_at(d, colon, ":")) {
+            emit(mut out, colon, colon + 1, .Punctuation)
+            at = colon + 1
+            in_value = true
+        }
+    }
+}
+
+priv const CSS_COMMENT: u64 = 1 << 32
+
+/// Whether the word that ends at `end` is a property: a colon follows, inside a block, and no `{`
+/// comes later on the line, which would make it a nested selector such as `a:hover {`.
+priv fn css_property(d: [u8], end: u64, to: u64, depth: u64) -> bool {
+    if depth == 0 || !starts_at(d, skip_space(d, end), ":") { return false }
+    let brace = find_at(d, end, "{")
+    brace == to || find_at(d, end, ";") < brace
+}
+
+priv fn markdown_line(mut h: Highlighter, line: str, mut out: Vec<syntax.Span>) {
+    let d: [u8] = line
+    let n = d.len()
+    let at = skip_space(d, 0)
+    let fence = starts_at(d, at, "```") || starts_at(d, at, "~~~")
+    if h.state is .Fence {
+        if fence {
+            h.state = .Normal
+            return emit(mut out, at, n, .Punctuation)
+        }
+        return syntax.lex_line(mut h.inner, line, mut out)
+    }
+    if fence {
+        h.state = .Fence
+        h.inner = syntax.start(line[at + 3..].trim())
+        return emit(mut out, at, n, .Punctuation)
+    }
+    if starts_at(d, at, "#") { return emit(mut out, at, n, .Keyword) }
+    if starts_at(d, at, ">") { return emit(mut out, at, n, .Comment) }
+    if starts_at(d, at, "- ") || starts_at(d, at, "* ") || starts_at(d, at, "+ ") {
+        emit(mut out, at, at + 1, .Operator)
+        at += 2
+    }
+    while at < n {
+        if d[at] == '`' {
+            let (end, _) = text_end(d, at + 1, '`', 1, false)
+            emit(mut out, at, end, .StringLit)
+            at = end
+        } else if starts_at(d, at, "**") && find_at(d, at + 2, "**") < n {
+            let end = find_at(d, at + 2, "**") + 2
+            emit(mut out, at, end, .Type)
+            at = end
+        } else if d[at] == '[' && find_at(d, at, "](") < n {
+            let mid = find_at(d, at, "](") + 1
+            let end = std.num.min(find_at(d, mid, ")") + 1, n)
+            emit(mut out, at, mid, .Function)
+            emit(mut out, mid, end, .Info)
+            at = end
+        } else {
+            at += 1
+        }
+    }
+}

@@ -1,0 +1,313 @@
+namespace paint
+
+/// A half-open pixel rectangle. Parts outside the canvas are clipped when it is drawn.
+@derive(Copy, Eq, Show)
+pub struct Rect { pub x0: i64, pub y0: i64, pub x1: i64, pub y1: i64 }
+
+pub fn Rect.width(r: Rect) -> i64 { r.x1 - r.x0 }
+pub fn Rect.height(r: Rect) -> i64 { r.y1 - r.y0 }
+
+/// A band of an opaque picture. Drawing uses the picture's own coordinates, and what falls outside
+/// the band is clipped, so a tall picture can be painted one band at a time.
+pub struct Canvas {
+    pub width: u64
+    /// Rows in the band.
+    pub height: u64
+    /// The picture's row where the band starts.
+    pub top: i64
+    /// `0xBBGGRR`, row by row. The row above the band comes first, for encoders that look back.
+    pub pixels: Vec<u32>
+}
+
+/// A canvas whose band is a whole picture.
+pub fn Canvas.new(width: u64, height: u64, fill: Rgb) -> Canvas {
+    Canvas { width, height, top: 0, pixels: Vec.filled(width * (height + 1), packed(fill)) }
+}
+
+/// Moves the band to the `height` rows that start at `top`, just below the last one. The new rows
+/// hold leftovers until they are painted.
+pub fn Canvas.move_down(mut c: Canvas, top: i64, height: u64) {
+    c.pixels.copy_within(0, c.height * c.width, c.width)
+    let want = c.width * (height + 1)
+    if c.pixels.len() > want { c.pixels.truncate(want) }
+    c.pixels.reserve(want - c.pixels.len())
+    while c.pixels.len() < want { c.pixels.push(0) }
+    c.top = top
+    c.height = height
+}
+
+/// The rows of the band, without the one above it.
+pub fn Canvas.rows(c: Canvas) -> [u32] { c.pixels.view_of()[c.width..] }
+
+@inline
+priv fn packed(c: Rgb) -> u32 { c.r.to_u32() | (c.g.to_u32() << 8) | (c.b.to_u32() << 16) }
+
+@inline
+priv fn unpacked(p: u32) -> Rgb { Rgb { r: (p & 255).to_u8(), g: ((p >> 8) & 255).to_u8(), b: ((p >> 16) & 255).to_u8() } }
+
+pub fn Canvas.bounds(c: Canvas) -> Rect { Rect { x0: 0, y0: c.top, x1: c.width.to_i64(), y1: c.top + c.height.to_i64() } }
+
+priv fn clip(c: Canvas, r: Rect) -> Rect {
+    let all = c.bounds()
+    Rect { x0: std.num.max(r.x0, 0), y0: std.num.max(r.y0, all.y0), x1: std.num.min(r.x1, all.x1), y1: std.num.min(r.y1, all.y1) }
+}
+
+/// Whether any row of `y0..y1` is in the band.
+pub fn Canvas.shows(c: Canvas, y0: i64, y1: i64) -> bool { y1 > c.top && y0 < c.top + c.height.to_i64() }
+
+@inline
+priv fn inside(c: Canvas, x: i64, y: i64) -> bool {
+    x >= 0 && y >= c.top && x < c.width.to_i64() && y < c.top + c.height.to_i64()
+}
+
+/// Where the pixel `(x, y)`, which must be inside, is kept.
+@inline
+priv fn index(c: Canvas, x: i64, y: i64) -> u64 { (y - c.top + 1).to_u64() * c.width + x.to_u64() }
+
+/// The color at `(x, y)`, or black outside the band.
+pub fn Canvas.at(c: Canvas, x: i64, y: i64) -> Rgb {
+    if !inside(c, x, y) { return BLACK }
+    unpacked(c.pixels[index(c, x, y)])
+}
+
+/// Mixes `color` over `(x, y)` with opacity `alpha`. Does nothing outside the band.
+pub fn Canvas.blend(mut c: Canvas, x: i64, y: i64, color: Rgb, alpha: f64) {
+    if alpha <= 0.0 || !inside(c, x, y) { return }
+    let i = index(c, x, y)
+    c.pixels[i] = packed(if alpha >= 1.0 { color } else { mix(unpacked(c.pixels[i]), color, alpha) })
+}
+
+/// Fills `r` with `color` at opacity `alpha`.
+pub fn Canvas.fill(mut c: Canvas, r: Rect, color: Rgb, alpha: f64) {
+    let k = clip(c, r)
+    if k.x0 >= k.x1 || k.y0 >= k.y1 || alpha <= 0.0 { return }
+    let n = k.width().to_u64()
+    for y in k.y0..k.y1 {
+        let at = index(c, k.x0, y)
+        let row = c.pixels.slice_mut(at, at + n)
+        if alpha >= 1.0 {
+            std.slice.fill(mut row, packed(color))
+            continue
+        }
+        // What is under a wash is nearly always flat, so the last answer usually serves again.
+        let from = row[0]
+        let to = packed(mix(unpacked(from), color, alpha))
+        for x in 0..n {
+            if row[x] != from {
+                from = row[x]
+                to = packed(mix(unpacked(from), color, alpha))
+            }
+            row[x] = to
+        }
+    }
+}
+
+/// Makes every row of the band a copy of the first row of `row`, which must be as wide.
+pub fn Canvas.fill_rows(mut c: Canvas, row: Canvas) requires row.width == c.width && row.height > 0 {
+    for y in 1..=c.height {
+        let _ = std.slice.copy_from(mut c.pixels.slice_mut(y * c.width, (y + 1) * c.width), row.rows()[..c.width])
+    }
+}
+
+/// The columns of row `y` where a shape that is flat inside `r` has nothing to work out: at least
+/// `inset` pixels from every side. Empty near the top and the bottom.
+priv fn flat_columns(r: Rect, inset: i64, y: i64) -> (i64, i64) {
+    if y < r.y0 + inset || y >= r.y1 - inset || r.x0 + inset >= r.x1 - inset { return (r.x1, r.x1) }
+    (r.x0 + inset, r.x1 - inset)
+}
+
+priv fn inset_of(radius: f64, extra: f64) -> i64 { std.f64.ceil(radius + extra).to_i64() + 1 }
+
+/// Signed distance from a pixel's centre to a rounded rectangle: negative inside.
+priv fn distance(r: Rect, radius: f64, x: i64, y: i64) -> f64 {
+    let hw = r.width().to_f64() / 2.0
+    let hh = r.height().to_f64() / 2.0
+    let dx = std.f64.abs(x.to_f64() + 0.5 - r.x0.to_f64() - hw) - hw + radius
+    let dy = std.f64.abs(y.to_f64() + 0.5 - r.y0.to_f64() - hh) - hh + radius
+    let outside = std.f64.hypot(std.f64.max(dx, 0.0), std.f64.max(dy, 0.0))
+    outside + std.f64.min(std.f64.max(dx, dy), 0.0) - radius
+}
+
+priv fn cover(d: f64) -> f64 { std.f64.clamp(0.5 - d, 0.0, 1.0) }
+
+/// Fills a rounded rectangle with an anti-aliased edge.
+pub fn Canvas.fill_rounded(mut c: Canvas, r: Rect, radius: f64, color: Rgb, alpha: f64) {
+    let k = clip(c, r)
+    let inset = inset_of(radius, 0.0)
+    if r.width() > inset * 2 && r.height() > inset * 2 {
+        c.fill(Rect { x0: r.x0 + inset, y0: r.y0 + inset, x1: r.x1 - inset, y1: r.y1 - inset }, color, alpha)
+    }
+    for y in k.y0..k.y1 {
+        let (from, to) = flat_columns(r, inset, y)
+        let x = k.x0
+        while x < k.x1 {
+            if x == from { x = to }
+            if x >= k.x1 { break }
+            c.blend(x, y, color, alpha * cover(distance(r, radius, x, y)))
+            x += 1
+        }
+    }
+}
+
+/// Strokes the inner edge of a rounded rectangle, `thickness` pixels wide.
+pub fn Canvas.stroke_rounded(mut c: Canvas, r: Rect, radius: f64, thickness: f64, color: Rgb) {
+    let k = clip(c, r)
+    let inset = inset_of(radius, thickness)
+    for y in k.y0..k.y1 {
+        let (from, to) = flat_columns(r, inset, y)
+        let x = k.x0
+        while x < k.x1 {
+            if x == from { x = to }
+            if x >= k.x1 { break }
+            let d = distance(r, radius, x, y)
+            c.blend(x, y, color, cover(d) - cover(d + thickness))
+            x += 1
+        }
+    }
+}
+
+/// Fills a disc.
+pub fn Canvas.disc(mut c: Canvas, cx: f64, cy: f64, radius: f64, color: Rgb) {
+    let reach = std.f64.ceil(radius) + 1.0
+    let x0 = (cx - reach).to_i64()
+    let y0 = (cy - reach).to_i64()
+    let n = (reach * 2.0).to_i64() + 1
+    for y in y0..y0 + n {
+        for x in x0..x0 + n {
+            let d = std.f64.hypot(x.to_f64() + 0.5 - cx, y.to_f64() + 0.5 - cy) - radius
+            c.blend(x, y, color, cover(d))
+        }
+    }
+}
+
+/// One layer of a drop shadow, thrown by a rounded rectangle and moved down by `offset`.
+@derive(Copy)
+pub struct Shadow {
+    pub offset: i64
+    /// How far the shadow reaches past the shape, in pixels.
+    pub spread: f64
+    /// Opacity right at the shape's edge.
+    pub peak: f64
+    /// Exponent of the falloff: higher fades sooner.
+    pub power: f64
+}
+
+/// Darkens the pixels around `r`. Draw it before the shape, which must cover the inside: the shadow
+/// is only worked out near the edges.
+pub fn Canvas.shadow(mut c: Canvas, r: Rect, radius: f64, s: Shadow) {
+    let moved = Rect { x0: r.x0, y0: r.y0 + s.offset, x1: r.x1, y1: r.y1 + s.offset }
+    let reach = std.f64.ceil(s.spread).to_i64()
+    let k = clip(c, Rect { x0: moved.x0 - reach, y0: moved.y0 - reach, x1: moved.x1 + reach, y1: moved.y1 + reach })
+    let inset = inset_of(radius, 0.0)
+    // Past the corners, every column of a row is as far from the shape.
+    let straight = Rect { x0: r.x0 + inset, y0: k.y0, x1: r.x1 - inset, y1: k.y1 }
+    // Beside the shape every row is the same, so it is worked out once.
+    let beside: Vec<f64> = []
+    for y in k.y0..k.y1 {
+        let covered = y >= r.y0 + inset && y < r.y1 - inset
+        let level = y >= moved.y0 + inset && y < moved.y1 - inset
+        if level && beside.len() == 0 {
+            for x in k.x0..k.x1 { beside.push(if x >= straight.x0 && x < straight.x1 { 0.0 } else { s.opacity(distance(moved, radius, x, y)) }) }
+        }
+        if straight.x0 < straight.x1 && !covered {
+            c.fill(Rect { y0: y, y1: y + 1, ..straight }, BLACK, s.opacity(distance(moved, radius, straight.x0, y)))
+        }
+        let x = k.x0
+        while x < k.x1 {
+            if x == straight.x0 && straight.x0 < straight.x1 {
+                x = straight.x1
+                continue
+            }
+            c.blend(x, y, BLACK, if level { beside[(x - k.x0).to_u64()] } else { s.opacity(distance(moved, radius, x, y)) })
+            x += 1
+        }
+    }
+}
+
+/// How dark the shadow is `d` pixels away from the shape.
+priv fn Shadow.opacity(s: Shadow, d: f64) -> f64 {
+    if d >= s.spread { return 0.0 }
+    if d <= 0.0 { s.peak } else { s.peak * std.f64.pow(1.0 - d / s.spread, s.power) }
+}
+
+/// Paints `color` through a coverage mask (one byte per pixel) whose top-left corner is `(x, y)`.
+@overflow(wrap)
+pub fn Canvas.stamp(mut c: Canvas, x: i64, y: i64, mask_width: u64, coverage: [u8], color: Rgb) {
+    if mask_width == 0 { return }
+    let rows = (coverage.len() / mask_width).to_i64()
+    let k = clip(c, Rect { x0: x, y0: y, x1: x + mask_width.to_i64(), y1: y + rows })
+    if k.x0 >= k.x1 || k.y0 >= k.y1 { return }
+    let n = k.width().to_u64()
+    let ink = packed(color)
+    let wide = spread(ink)
+    for row in k.y0..k.y1 {
+        let at = index(c, k.x0, row)
+        let from = (row - y).to_u64() * mask_width + (k.x0 - x).to_u64()
+        let mask: [u8] = coverage[from..from + n]
+        let out = c.pixels.slice_mut(at, at + n)
+        for i in 0..n {
+            let a = mask[i].to_u64()
+            if a == 0 { continue }
+            out[i] = if a == 255 { ink } else { gather(spread(out[i]) * (255 - a) + wide * a) }
+        }
+    }
+}
+
+/// The three channels of a pixel, 21 bits apart, so one multiplication scales them all.
+@inline
+@overflow(wrap)
+priv fn spread(p: u32) -> u64 {
+    let v = p.to_u64()
+    (v & 0xff) | ((v & 0xff00) << 13) | ((v & 0xff0000) << 26)
+}
+
+/// Divides each spread channel by 255, rounding to nearest, and packs them again.
+@inline
+@overflow(wrap)
+priv fn gather(v: u64) -> u32 {
+    let lanes = (1u64 | (1 << 21) | (1 << 42))
+    let low = lanes * 0x1fff
+    // (n + (n >> 8) + 1) >> 8 is n / 255 for every n a channel can hold.
+    let n = v + lanes * 127
+    let q = (n + ((n >> 8) & low) + lanes) >> 8
+    ((q & 0xff) | ((q >> 13) & 0xff00) | ((q >> 26) & 0xff0000)).to_u32()
+}
+
+/// The pixels under a rounded rectangle's corners, saved before the shape is drawn.
+pub struct Corners { priv shape: Rect, priv radius: f64, priv top: Canvas, priv bottom: Canvas }
+
+/// Saves what lies under the corners of `r`.
+pub fn Canvas.save_corners(c: Canvas, r: Rect, radius: f64) -> Corners {
+    let n = std.f64.ceil(radius).to_i64()
+    Corners {
+        shape: r, radius,
+        top: c.crop(Rect { x0: r.x0, y0: r.y0, x1: r.x1, y1: r.y0 + n }),
+        bottom: c.crop(Rect { x0: r.x0, y0: r.y1 - n, x1: r.x1, y1: r.y1 }),
+    }
+}
+
+/// Cuts the corners of the shape back to the saved background, shadow included.
+pub fn Canvas.round_corners(mut c: Canvas, saved: Corners) {
+    let r = saved.shape
+    let n = std.f64.ceil(saved.radius).to_i64()
+    for i in 0..n {
+        for j in 0..n {
+            for x in [r.x0 + j, r.x1 - 1 - j] {
+                let above = r.y0 + i
+                let below = r.y1 - n + i
+                c.blend(x, above, saved.top.at(x - r.x0, i), 1.0 - cover(distance(r, saved.radius, x, above)))
+                c.blend(x, below, saved.bottom.at(x - r.x0, i), 1.0 - cover(distance(r, saved.radius, x, below)))
+            }
+        }
+    }
+}
+
+/// A copy of the pixels in `r`, moved to the origin.
+priv fn Canvas.crop(c: Canvas, r: Rect) -> Canvas {
+    let out = Canvas.new(r.width().to_u64(), r.height().to_u64(), BLACK)
+    let k = clip(c, r)
+    for y in k.y0..k.y1 {
+        for x in k.x0..k.x1 { out.blend(x - r.x0, y - r.y0, c.at(x, y), 1.0) }
+    }
+    move out
+}

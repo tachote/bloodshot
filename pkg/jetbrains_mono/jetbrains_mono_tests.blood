@@ -1,0 +1,8 @@
+namespace jetbrains_mono
+
+test "the fonts arrive whole" {
+    // CRC-32 of the TTF files.
+    assert std.hash.crc32(regular()?) == 0xdd7b38d6
+    assert std.hash.crc32(bold()?) == 0xdb95bdeb
+    assert std.hash.crc32(italic()?) == 0x521272dc
+}

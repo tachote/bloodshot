@@ -1,0 +1,6 @@
+/// A small CPU canvas: opaque sRGB pixels, rounded shapes, shadows and coverage masks.
+Package {
+    name: "paint"
+    version: "0.1.0"
+    caps: []
+}

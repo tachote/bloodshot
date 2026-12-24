@@ -1,0 +1,40 @@
+namespace bloodshot
+
+/// Hands the PNG named by its first argument to whichever clipboard this desktop has. The tools stay
+/// behind to serve the picture, so nothing of theirs may hold this process.
+priv const COPY: str = "
+f=$$1
+if command -v osascript >/dev/null; then
+    exec osascript -e 'on run a' -e 'set the clipboard to (read (POSIX file (item 1 of a)) as «class PNGf»)' -e 'end run' \"$$f\" >/dev/null 2>&1
+elif [ -n \"$$WSL_DISTRO_NAME\" ] && command -v powershell.exe >/dev/null; then
+    BLOODSHOT_IMAGE=$$(wslpath -w \"$$f\") WSLENV=\"BLOODSHOT_IMAGE:$$WSLENV\" exec powershell.exe -NoProfile -STA -Command 'Add-Type -AssemblyName System.Windows.Forms, System.Drawing; $$i = [Drawing.Image]::FromFile($$env:BLOODSHOT_IMAGE); [Windows.Forms.Clipboard]::SetImage($$i); $$i.Dispose()' >/dev/null 2>&1 </dev/null
+elif [ -n \"$$WAYLAND_DISPLAY\" ] && command -v wl-copy >/dev/null; then
+    exec wl-copy --type image/png <\"$$f\" >/dev/null 2>&1
+elif [ -n \"$$DISPLAY\" ] && command -v xclip >/dev/null; then
+    exec xclip -selection clipboard -t image/png -i \"$$f\" >/dev/null 2>&1
+fi
+exit 127"
+
+/// Puts `png` on the clipboard.
+fn copy_picture(png: Vec<u8>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failure } {
+    // The session's own folder, which nobody else can read, when there is one.
+    let session = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    let folder = if session.is_empty() { std.sys.temp_dir() } else { move session }
+    let path = "$folder/bloodshot-${std.sys.Process.pid()}.png"
+    let status: std.sys.Exit = try {
+        std.sys.Fs.write_atomic(path, png)?
+        let cmd = std.sys.argv_command(["sh", "-c", COPY.clone(), "sh", path.clone()])
+        // PowerShell takes a second or two to start.
+        std.sys.timeout(mut cmd, 20_000_000_000)
+        std.sys.Process.run_status(cmd)?.status
+    } catch { _ => std.sys.Exit.Unknown }
+    try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => () }
+    match status {
+        .Code { code } => {
+            if code == 0 { return }
+            if code == 127 { fail bad_input("there is no clipboard to copy to", "Install wl-clipboard on Wayland or xclip on X11, or write a file with -o") }
+        }
+        _ => (),
+    }
+    fail bad_input("the clipboard did not take the picture", "Write it to a file with -o instead")
+}

@@ -1,0 +1,179 @@
+namespace bloodshot
+
+/// A [[truetype.Face]] laid out on a grid: a character takes one cell, or two when it is wide.
+pub struct Face {
+    priv glyphs: truetype.Face
+    /// Characters that are pictures, such as color emoji.
+    priv pictures: Map<u32, paint.Picture>
+    pub ascent: i64
+    pub descent: i64
+    /// Pixels in a cell.
+    pub advance: i64
+}
+
+pub fn Face.new(font: truetype.Font, px: f64, probe: u32) -> Face {
+    let glyphs = truetype.Face.new(font, px)
+    let _ = glyphs.load(font, probe)
+    let ascent = glyphs.ascent
+    let descent = glyphs.descent
+    let advance = std.f64.round(glyphs.glyph(probe).advance).to_i64()
+    Face { glyphs: move glyphs, pictures: Map.new(), ascent, descent, advance }
+}
+
+/// A code from here on is a glyph of the font, counted from here: part of a ligature.
+const JOINED: u32 = 0x200000
+
+/// Added to a code, these ask for its glyph in the bold or in the italic font.
+const BOLD: u32 = 0x1000000
+const ITALIC: u32 = 0x2000000
+
+/// The glyph of `font` for `code`, whose style is not looked at.
+fn glyph_in(font: truetype.Font, code: u32) -> Option<u64> {
+    let bare = code & (BOLD - 1)
+    if bare >= JOINED { .Some((bare - JOINED).to_u64()) } else { font.glyph_index(bare) }
+}
+
+/// The fonts a picture is drawn with.
+pub struct Fonts {
+    /// The code font, and the ones that have what it lacks.
+    pub list: Vec<truetype.Font>
+    pub bold: Option<truetype.Font>
+    pub italic: Option<truetype.Font>
+}
+
+pub fn Fonts.only(move font: truetype.Font) -> Fonts { Fonts { list: [move font], bold: .None, italic: .None } }
+
+/// The font for codes of this style: the code font when there is no other.
+fn Fonts.styled(f: Fonts, style: u32) -> view truetype.Font {
+    if style & BOLD != 0 && f.bold is .Some(b) { return b }
+    if style & ITALIC != 0 && f.italic is .Some(i) { return i }
+    f.list[0]
+}
+
+/// Font `k` of the list, where the first stands for the one with the style of `code`.
+fn Fonts.nth(f: Fonts, k: u64, code: u32) -> view truetype.Font {
+    if k == 0 || k >= f.list.len() { return f.styled(code) }
+    f.list[k]
+}
+
+/// The style `theme` asks for in `tone`, or 0 when there is no font for it.
+fn Fonts.style(f: Fonts, theme: Theme, tone: syntax.Tone) -> u32 {
+    let bit = tone_bit(tone)
+    if theme.bold & bit != 0 && f.bold is .Some(_) { return BOLD }
+    if theme.italic & bit != 0 && f.italic is .Some(_) { return ITALIC }
+    0
+}
+
+/// Cells that `code` takes.
+@inline
+pub fn cells_of(code: u32) -> u64 {
+    if code < 0x1100 { return 1 }
+    if std.text.Char.check(code) is .Some(c) && std.text.char_width(c) == 2 { 2 } else { 1 }
+}
+
+/// Cells that `text` takes.
+pub fn text_cells(text: str) -> u64 {
+    let n: u64 = 0
+    for c in text.chars() { n += cells_of(c) }
+    n
+}
+
+/// Loads the glyph for `code` from the first of `fonts` that has it. Returns whether one does.
+pub fn Face.load(mut f: Face, fonts: Fonts, code: u32) -> bool {
+    if code >= JOINED {
+        let font = fonts.styled(code)
+        f.glyphs.load_glyph(font, code, glyph_in(font, code) ?? 0)
+        return true
+    }
+    if fonts.list[0].glyph_index(code) is .Some(_) { return f.glyphs.load(fonts.list[0], code) }
+    if f.pictures.contains(code) { return true }
+    let room = f.advance * cells_of(code).to_i64()
+    for i in 1..fonts.list.len() {
+        let gid = fonts.list[i].glyph_index(code) ?? { continue }
+        if fonts.list[i].picture(gid) is .Some(p) {
+            if f.fit(p, room) is .Some(picture) {
+                f.pictures.insert(code, move picture)
+                return true
+            }
+        }
+        if f.glyphs.load_in(fonts.list[i], code, room.to_f64()) { return true }
+    }
+    f.glyphs.load(fonts.list[0], code)
+}
+
+/// `p` decoded and shrunk to the cells it goes in.
+priv fn Face.fit(f: Face, p: truetype.Picture, room: i64) -> Option<paint.Picture> {
+    let full: image.Image = image.decode(p.png, image.Caps.default()) catch { _ => return .None }
+    if full.w == 0 || full.h == 0 { return .None }
+    let whole = paint.Picture.from_rgba(full.w.to_u64(), full.h.to_u64(), full.pixels)
+    let w = room.to_u64()
+    let h = std.num.max(w * whole.height / whole.width, 1)
+    .Some(whole.resized(w, h))
+}
+
+pub fn Face.load_text(mut f: Face, fonts: Fonts, text: str) {
+    for code in text.chars() { let _ = f.load(fonts, code) }
+}
+
+/// Where the top of a picture goes, from the baseline: centred on the line.
+pub fn Face.picture_top(f: Face, p: paint.Picture) -> i64 { (f.descent - f.ascent - p.height.to_i64()) / 2 }
+
+pub fn Face.picture(f: Face, code: u32) -> Option<view paint.Picture> { f.pictures.get_view(code) }
+
+/// The rows a loaded glyph covers, relative to the baseline: first, and one past the last.
+pub fn Face.extent(f: Face, code: u32) -> (i64, i64) {
+    if f.pictures.get_view(code) is .Some(p) {
+        let top = f.picture_top(p)
+        return (top, top + p.height.to_i64())
+    }
+    let m = f.glyphs.glyph(code).mask
+    (m.top, m.top + m.height.to_i64())
+}
+
+pub fn Face.width(f: Face, text: str) -> i64 { text_cells(text).to_i64() * f.advance }
+
+/// The baseline that centres a line of text in a band `height` tall whose top is `y`.
+pub fn Face.baseline(f: Face, y: i64, height: i64) -> i64 {
+    y + (height - f.ascent - f.descent) / 2 + f.ascent
+}
+
+/// Paints a glyph, which must be loaded.
+pub fn Face.draw_char(f: Face, mut c: paint.Canvas, code: u32, x: i64, baseline: i64, ink: paint.Rgb) {
+    let m = f.glyphs.glyph(code).mask
+    c.stamp(x + m.left, baseline + m.top, m.width, m.coverage, ink)
+}
+
+/// Paints a character that may be a picture, faded toward `veil`.
+pub fn Face.draw_any(f: Face, mut c: paint.Canvas, code: u32, x: i64, baseline: i64, ink: paint.Rgb, veil: paint.Rgb, fade: f64) {
+    if f.pictures.len() > 0 && f.pictures.get_view(code) is .Some(p) {
+        c.place(x, baseline + f.picture_top(p), p, veil, fade)
+        return
+    }
+    f.draw_char(mut c, code, x, baseline, ink)
+}
+
+/// Paints `text`, whose glyphs must be loaded.
+pub fn Face.draw(f: Face, mut c: paint.Canvas, text: str, x: i64, baseline: i64, ink: paint.Rgb) {
+    let pen = x
+    for code in text.chars() {
+        f.draw_any(mut c, code, pen, baseline, ink, ink, 0.0)
+        pen += f.advance * cells_of(code).to_i64()
+    }
+}
+
+/// `text` cut on the left to fit `width`: the end of a path names the file.
+pub fn Face.fit_text(f: Face, text: str, width: i64) -> str {
+    if f.width(text) <= width { return text.clone() }
+    let codes: Vec<u64> = []
+    let at: u64 = 0
+    while at < text.len() {
+        codes.push(at)
+        at += std.text.decode_char(text, at).len
+    }
+    let room = std.num.max(width / f.advance - 1, 0).to_u64()
+    let from = codes.len()
+    while from > 0 && text_cells(text[codes[from - 1]..]) <= room { from -= 1 }
+    if from == codes.len() { return "…" }
+    let tail: str = text[codes[from]..].clone()
+    "…$tail"
+}

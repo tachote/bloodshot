@@ -1,0 +1,120 @@
+namespace bloodshot
+
+/// Cells `from..to` of the line numbered `line`. A whole-line region covers the row, gutter included.
+@derive(Copy, Eq, Show)
+pub struct Region { pub line: u64, pub from: u64, pub to: u64, pub whole: bool }
+
+priv const SPEC_HELP: str = "Use 5, 10-20 or 1,5,10-20. --highlight also takes columns: 15:3-9 is line 15, columns 3 to 9"
+
+priv fn number(text: str, spec: str) -> u64 fails { Failure } {
+    let n = std.num.parse_u64(text.trim()) catch { _ => fail usage("`$spec` is not a line spec", SPEC_HELP) }
+    if n == 0 { fail usage("`$spec` has a 0, and lines and columns count from 1", SPEC_HELP) }
+    n
+}
+
+priv fn range(text: str, spec: str) -> (u64, u64) fails { Failure } {
+    let ends = text.split("-")
+    if ends.len() > 2 { fail usage("`$spec` is not a line spec", SPEC_HELP) }
+    let a = number(ends[0], spec)?
+    let b = if ends.len() == 2 { number(ends[1], spec)? } else { a }
+    if b < a { fail usage("`$spec` ends before it starts", "Write `$b-$a`") }
+    (a, b)
+}
+
+/// Reads `1,5,10-20` as inclusive ranges.
+pub fn parse_lines(spec: str) -> Vec<(u64, u64)> fails { Failure } {
+    let out: Vec<(u64, u64)> = []
+    for part in spec.split(",") { out.push(range(part, spec)?) }
+    move out
+}
+
+/// Reads `15`, `10-20` or `15:20-45`, separated by commas. Lines the source does not have are skipped.
+pub fn parse_regions(spec: str, source: Source) -> Vec<Region> fails { Failure } {
+    let out: Vec<Region> = []
+    for part in spec.split(",") {
+        let halves = part.split(":")
+        if halves.len() > 2 { fail usage("`$spec` is not a region", SPEC_HELP) }
+        let (first, last) = range(halves[0], spec)?
+        let columns: Option<(u64, u64)> = if halves.len() == 2 { .Some(range(halves[1], spec)?) } else { .None }
+        for line in source.lines {
+            if line.number < first || line.number > last { continue }
+            if columns is .Some(c) {
+                let from = line.cell_of(c.0 - 1)
+                let to = line.cell_of(c.1)
+                if from < to { out.push(Region { line: line.number, from, to, whole: false }) }
+            } else {
+                out.push(Region { line: line.number, from: 0, to: line.cells.len(), whole: true })
+            }
+        }
+    }
+    move out
+}
+
+/// Every occurrence of `needle`. With `overlapping`, "aa" is found twice in "aaa", so that a
+/// redaction leaves no tail in sight.
+pub fn find_text(needle: str, source: Source, overlapping: bool) -> Vec<Region> {
+    let (wanted, _) = clean(needle)
+    let out: Vec<Region> = []
+    if wanted.is_empty() { return move out }
+    for line in source.lines {
+        let from: u64 = 0
+        while (try line.text.find_from(wanted, from)).ok() is .Some(at) {
+            let first = line.cell_at(at)
+            let to = line.cell_at(at + wanted.len())
+            out.push(Region { line: line.number, from: first, to, whole: false })
+            from = at + if overlapping { std.text.decode_char(line.text, at).len } else { wanted.len() }
+        }
+    }
+    move out
+}
+
+/// Every non-empty match of a regular expression, line by line.
+pub fn find_pattern(pattern: str, source: Source) -> Vec<Region> fails { Failure } {
+    let m = regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime }) catch {
+        regex.Refused { why, .. } => fail usage("the pattern `$pattern` does not compile: $why", "Escape symbols that should match themselves, or use --mark or --redact for plain text")
+    }
+    let out: Vec<Region> = []
+    for line in source.lines {
+        let hits = regex.find_all(m, line.text)
+        for i in 0..hits.len() {
+            let hit = hits.get(i)
+            if hit.hi > hit.lo {
+                out.push(Region { line: line.number, from: line.cell_at(hit.lo), to: line.cell_at(hit.hi), whole: false })
+            }
+        }
+    }
+    move out
+}
+
+/// One row of the picture before wrapping: a line by its index, or a run of hidden lines.
+@derive(Copy, Eq, Show)
+pub enum Shown { Line(u64), Gap(u64) }
+
+/// The lines to draw. `context` keeps that many lines around each mark; otherwise `ranges` rules, and
+/// no ranges means everything.
+pub fn select(source: Source, ranges: [(u64, u64)], marks: [Region], context: Option<u64>) -> Vec<Shown> {
+    let out: Vec<Shown> = []
+    let hidden: u64 = 0
+    for i in 0..source.lines.len() {
+        let n = source.lines[i].number
+        let keep = false
+        if context is .Some(c) {
+            for m in marks {
+                if n + c >= m.line && n <= m.line + c { keep = true }
+            }
+        } else {
+            keep = ranges.len() == 0
+            for r in ranges {
+                if n >= r.0 && n <= r.1 { keep = true }
+            }
+        }
+        if !keep {
+            hidden += 1
+            continue
+        }
+        if hidden > 0 && out.len() > 0 { out.push(.Gap(hidden)) }
+        hidden = 0
+        out.push(.Line(i))
+    }
+    move out
+}

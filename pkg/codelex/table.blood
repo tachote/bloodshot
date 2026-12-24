@@ -1,0 +1,176 @@
+namespace codelex
+
+/// Scans `line` from byte `from` with a language's table and returns what stays open.
+priv fn table_line(rules: Rules, state: State, line: str, from: u64, mut out: Vec<syntax.Span>) -> State {
+    let d: [u8] = line
+    let n = d.len()
+    let at = from
+    match state {
+        .BlockComment => {
+            let end = find_at(d, at, rules.block_close)
+            if end == n && !starts_at(d, n, rules.block_close) {
+                emit(mut out, at, n, .Comment)
+                return .BlockComment
+            }
+            emit(mut out, at, end + rules.block_close.len(), .Comment)
+            at = end + rules.block_close.len()
+        }
+        .Text { quote, count } => {
+            let (end, closed) = text_end(d, at, quote, count, count == 3)
+            emit(mut out, at, end, .StringLit)
+            if !closed { return state }
+            at = end
+        }
+        _ => (),
+    }
+    if rules.targets && at == 0 && n > 0 && !is_space(d[0]) && d[0] != '#' {
+        let colon = find_at(d, 0, ":")
+        if colon < n && !starts_at(d, colon, ":=") && find_at(d, 0, "=") > colon {
+            emit(mut out, 0, colon, .Function)
+            at = colon
+        }
+    }
+    let first = skip_space(d, 0)
+    // The previous word when only spaces separate it from this one, to spot `class Name`.
+    let after_type_word = false
+    let after_dot = false
+    while at < n {
+        let c = d[at]
+        if is_space(c) {
+            let end = skip_space(d, at)
+            emit(mut out, at, end, .Space)
+            at = end
+            continue
+        }
+        let was_dot = after_dot
+        let was_type_word = after_type_word
+        after_dot = false
+        after_type_word = false
+        if starts_at(d, at, rules.block_open) {
+            let end = find_at(d, at + rules.block_open.len(), rules.block_close)
+            if end == n {
+                emit(mut out, at, n, .Comment)
+                return .BlockComment
+            }
+            emit(mut out, at, end + rules.block_close.len(), .Comment)
+            at = end + rules.block_close.len()
+            continue
+        }
+        if opens_comment(rules, d, at) {
+            emit(mut out, at, n, .Comment)
+            return .Normal
+        }
+        let is_quote = holds(rules.quotes, c)
+        if is_quote || holds(rules.raw_quotes, c) {
+            let triple = rules.triple && at + 2 < n && d[at + 1] == c && d[at + 2] == c
+            let count: u64 = if triple { 3 } else { 1 }
+            let (end, closed) = text_end(d, at + count, c, count, is_quote)
+            emit(mut out, at, end, .StringLit)
+            if !closed && (triple || !is_quote) { return .Text { quote: c, count } }
+            at = end
+            continue
+        }
+        if is_digit(c) {
+            let end = number_end(d, at)
+            emit(mut out, at, end, .Number)
+            at = end
+            continue
+        }
+        let next_is_word = at + 1 < n && is_word(d[at + 1])
+        if next_is_word && ((c == '@' && rules.at_names) || (c == '#' && rules.directives && at == first)) {
+            let end = word_end(d, at + 1)
+            emit(mut out, at, end, if c == '@' { .Function } else { .Keyword })
+            at = end
+            continue
+        }
+        if c == '\\' && rules.backslash_names && next_is_word {
+            let end = word_end(d, at + 1)
+            emit(mut out, at, end, .Keyword)
+            at = end
+            continue
+        }
+        if c == '$' && rules.dollar_names && next_is_word {
+            let end = word_end(d, at + 1)
+            emit(mut out, at, end, .Variable)
+            at = end
+            continue
+        }
+        if c == ':' && rules.symbols && next_is_word && (at == 0 || (d[at - 1] != ':' && !is_word(d[at - 1]))) {
+            let end = word_end(d, at + 1)
+            emit(mut out, at, end, .Constant)
+            at = end
+            continue
+        }
+        let named = rules.name_signs.len() > 0 && holds(rules.name_signs, c)
+        if is_word(c) || (named && c != '.' && c != '\'') {
+            let end = word_end(d, at)
+            while end < n && holds(rules.name_signs, d[end]) { end = word_end(d, end + 1) }
+            let word: str = line[at..end].clone()
+            let key = if rules.ignore_case { word.ascii_lower_str() } else { word.clone() }
+            let tone = if !was_dot && rules.keywords.contains(key) {
+                after_type_word = names_type(key)
+                syntax.Tone.Keyword
+            } else if !was_dot && rules.constants.contains(key) {
+                syntax.Tone.Constant
+            } else if rules.types.contains(key) {
+                syntax.Tone.Type
+            } else if rules.commands && at == first && !starts_at(d, end, ":") {
+                syntax.Tone.Function
+            } else if rules.lists {
+                if at > 0 && d[at - 1] == '(' { syntax.Tone.Function } else { syntax.Tone.Variable }
+            } else if rules.plain_words {
+                syntax.Tone.Plain
+            } else {
+                word_tone(d, at, end, was_dot, was_type_word)
+            }
+            emit(mut out, at, end, tone)
+            at = end
+            continue
+        }
+        after_dot = c == '.' || (c == '>' && at > 0 && d[at - 1] == '-')
+        emit(mut out, at, at + 1, if holds("(){}[],;.:", c) { .Punctuation } else { .Operator })
+        at += 1
+    }
+    .Normal
+}
+
+/// `#` opens a comment only at the start or after a space, so `$#`, `a#b` and `${x#y}` stay code.
+priv fn opens_comment(rules: Rules, d: [u8], at: u64) -> bool {
+    for mark in rules.line_comments {
+        if starts_at(d, at, mark) && (mark != "#" || at == 0 || is_space(d[at - 1]) || holds(";){}", d[at - 1])) { return true }
+    }
+    false
+}
+
+priv fn holds(set: str, c: u8) -> bool {
+    let d: [u8] = set
+    for x in d {
+        if x == c { return true }
+    }
+    false
+}
+
+/// Whether the word after `key` is a type.
+priv fn names_type(key: str) -> bool {
+    match key {
+        "class" | "interface" | "struct" | "enum" | "trait" | "extends" | "implements" | "new" | "record" | "object" | "protocol" | "type" | "module"
+        | "message" | "contract" | "instanceof" => true,
+        _ => false,
+    }
+}
+
+/// The tone of an ordinary word, from its spelling and its neighbours.
+priv fn word_tone(d: [u8], start: u64, end: u64, after_dot: bool, after_type_word: bool) -> syntax.Tone {
+    let next = skip_space(d, end)
+    let call = next < d.len() && d[next] == '('
+    if after_type_word { return .Type }
+    if call { return if is_upper(d[start]) && !after_dot { .Type } else { .Function } }
+    if after_dot { return if is_upper(d[start]) { .Type } else { .Property } }
+    if is_upper(d[start]) {
+        for i in start..end {
+            if is_lower(d[i]) { return .Type }
+        }
+        return if end - start > 1 { .Constant } else { .Type }
+    }
+    .Variable
+}

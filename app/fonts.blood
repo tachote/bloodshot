@@ -1,0 +1,146 @@
+namespace bloodshot
+
+/// Installed fonts that fill in what the code font lacks, best first, by the start of their file names
+/// without capitals, spaces or dashes.
+priv const FALLBACKS: [str; 24] = [
+    "notocoloremoji", "applecoloremoji", "dejavusansmono", "notosansmonocjk", "notosanscjk", "sourcehansans", "notosanssc", "notosansjp", "notosanskr",
+    "droidsansfallback", "wqymicrohei", "wqyzenhei", "ipag", "hiraginosansgb", "pingfang", "applesdgothicneo", "arialunicode", "msyh", "msgothic",
+    "malgun", "notosansmono", "dejavusans", "notosanssymbols", "unifont",
+]
+
+/// Deepest folder that is searched for fonts.
+priv const MAX_DEPTH: u64 = 5
+
+/// The fonts to draw `text` with: the one named `wanted` or the embedded one, and then the installed
+/// fonts that have the characters it lacks. They are only looked for when there are some.
+pub fn fonts_for(wanted: Option<str>, text: str, bold: bool, italic: bool) -> Fonts needs { std.sys.Env, std.sys.Fs } fails { Failure } {
+    let out = Fonts { list: font_list(wanted, text)?, bold: .None, italic: .None }
+    if wanted is .Some(name) {
+        if bold { out.bold = sibling(name, "bold") }
+        if italic { out.italic = sibling(name, "italic") }
+    } else {
+        if bold { out.bold = .Some(truetype.Font.parse(jetbrains_mono.bold() catch { _ => [] }) catch { _ => fail broken("the embedded bold font does not parse") }) }
+        if italic { out.italic = .Some(truetype.Font.parse(jetbrains_mono.italic() catch { _ => [] }) catch { _ => fail broken("the embedded italic font does not parse") }) }
+    }
+    move out
+}
+
+/// The bold or the italic that goes with the font `name`. Without one, its letters stay regular.
+priv fn sibling(name: str, style: str) -> Option<truetype.Font> needs { std.sys.Env, std.sys.Fs } {
+    let family = plain_name(name)
+    if family.ends_with("regular") { family = family[..family.len() - "regular".len()].clone() }
+    let want = "$family$style"
+    let files: Vec<str> = []
+    if name.contains("/") || name.contains(".") {
+        fonts_under(if name.contains("/") { std.path.parent(name) catch { _ => "." } } else { "." }, MAX_DEPTH, mut files)
+    } else { files = font_files() }
+    for path in files {
+        if plain_name(path) == want && read_font(path) is .Some(font) {
+            if can_draw_code(font) { return .Some(move font) }
+        }
+    }
+    .None
+}
+
+priv fn font_list(wanted: Option<str>, text: str) -> Vec<truetype.Font> needs { std.sys.Env, std.sys.Fs } fails { Failure } {
+    let fonts: Vec<truetype.Font> = []
+    if wanted is .Some(name) {
+        let font = font_named(name)?
+        if !can_draw_code(font) { fail bad_input("the font `$name` has no letters of a usable size", "Pass a font made for text, such as a monospaced one") }
+        fonts.push(move font)
+    }
+    fonts.push(code_font()?)
+    let missing: Set<u32> = Set.new()
+    let bytes: [u8] = text
+    if bytes.all({ b => b < 128 }) { return move fonts }
+    for char in text.chars() {
+        let c: u32 = char
+        if c < 128 || is_invisible(c) || missing.contains(c) { continue }
+        let has = false
+        for f in fonts { has = has || f.glyph_index(c) is .Some(_) }
+        if !has { let _ = missing.insert(c) }
+    }
+    if missing.len() == 0 { return move fonts }
+    let files = font_files()
+    for start in FALLBACKS {
+        for path in files {
+            if !plain_name(path).starts_with(start) { continue }
+            let .Some(font) = read_font(path) else { continue }
+            let found = [c for c in missing.items_view() if font.glyph_index(c) is .Some(_)]
+            if found.len() == 0 { continue }
+            for c in found { let _ = missing.remove(c) }
+            fonts.push(move font)
+            if missing.len() == 0 { return move fonts }
+        }
+    }
+    move fonts
+}
+
+/// Whether `font` has letters with sensible sizes: a font of icons or a damaged one may not.
+fn can_draw_code(font: truetype.Font) -> bool {
+    let .Some(m) = font.glyph_index('M') else { return false }
+    let em = font.units_per_em
+    let advance = font.advance(m)
+    let height = font.ascent - font.descent
+    advance * 10 >= em && advance <= em * 3 && height * 10 >= em.to_i64() * 5 && height <= em.to_i64() * 5 && font.ascent > 0
+}
+
+priv fn font_named(name: str) -> truetype.Font needs { std.sys.Env, std.sys.Fs } fails { Failure } {
+    if name.contains("/") || name.contains(".") {
+        return read_font(name) ?? { fail usage("`$name` is not a font that can be read", "Pass a .ttf, .otf or .ttc file, or the name of an installed font") }
+    }
+    let want = plain_name(name)
+    for path in font_files() {
+        let have = plain_name(path)
+        if have == want || have == "${want}regular" {
+            if read_font(path) is .Some(font) { return move font }
+        }
+    }
+    fail usage("no installed font is called `$name`", "Pass the path of a .ttf, .otf or .ttc file instead")
+}
+
+priv fn read_font(path: str) -> Option<truetype.Font> needs { std.sys.Fs } {
+    try { .Some(truetype.Font.parse(std.sys.Fs.read(path)?)?) } catch { _ => .None }
+}
+
+/// `Fira Code`, `fonts/FiraCode-Regular.ttf` and `FiraCode[wght].ttf` as `firacode` and `firacoderegular`.
+priv fn plain_name(path: str) -> str {
+    let parts = path.replace("\\", "/").split("/")
+    let base = parts[parts.len() - 1].split("[")[0].ascii_lower_str()
+    for end in [".ttf", ".otf", ".ttc"] {
+        if base.ends_with(end) { base = base[..base.len() - end.len()].clone() }
+    }
+    base.replace(" ", "").replace("-", "").replace("_", "")
+}
+
+/// Every font file in the folders where systems keep them, the user's first.
+priv fn font_files() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let out: Vec<str> = []
+    if !home.is_empty() {
+        for folder in [".local/share/fonts", ".fonts", "Library/Fonts"] { fonts_under("$home/$folder", 0, mut out) }
+    }
+    for folder in ["/usr/local/share/fonts", "/usr/share/fonts", "/run/current-system/sw/share/X11/fonts", "/Library/Fonts", "/System/Library/Fonts", "C:/Windows/Fonts"] {
+        fonts_under(folder, 0, mut out)
+    }
+    move out
+}
+
+priv fn fonts_under(folder: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    // A folder that is not there or cannot be read has no fonts to offer.
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(folder) catch { _ => [] }
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for e in entries {
+        let path = "$folder/${e.name}"
+        let lower = e.name.ascii_lower_str()
+        if e.kind is .Dir {
+            if depth < MAX_DEPTH { fonts_under(path, depth + 1, mut out) }
+        } else if lower.ends_with(".ttf") || lower.ends_with(".otf") || lower.ends_with(".ttc") {
+            out.push(move path)
+        }
+    }
+}
+
+priv fn code_font() -> truetype.Font fails { Failure } {
+    try { truetype.Font.parse(jetbrains_mono.regular()?)? } catch { _ => fail broken("the embedded code font does not parse") }
+}

@@ -1,0 +1,7 @@
+/// TrueType and OpenType fonts: anti-aliased glyphs, ligatures and color emoji. Pure Blood: no capabilities, no FFI.
+Package {
+    name: "truetype"
+    version: "0.1.0"
+    caps: []
+    test_deps: [Dep { name: "jetbrains_mono" }]
+}

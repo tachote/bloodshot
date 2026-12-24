@@ -1,0 +1,87 @@
+namespace truetype
+
+/// The glyphs a program needs, drawn once at one size.
+///
+/// Load the characters first and then place them. Once they are loaded the [[Font]] can be dropped.
+pub struct Face {
+    pub px: f64
+    /// Pixels from the baseline to the top of a line, rounded up.
+    pub ascent: i64
+    /// Pixels from the baseline to the bottom of a line, rounded up: positive.
+    pub descent: i64
+    priv glyphs: Vec<Glyph>
+    /// Where each character's glyph is in `glyphs`.
+    priv places: Map<u32, u64>
+}
+
+pub struct Glyph {
+    pub mask: Mask
+    /// How far the pen moves after this glyph, in pixels.
+    pub advance: f64
+}
+
+/// An empty face of `font` at `px` pixels per em.
+pub fn Face.new(font: Font, px: f64) -> Face {
+    let scale = px / font.units_per_em.to_f64()
+    let ascent = std.f64.ceil(font.ascent.to_f64() * scale).to_i64()
+    let descent = std.f64.ceil(0.0 - font.descent.to_f64() * scale).to_i64()
+    Face { px, ascent, descent, glyphs: [], places: Map.new() }
+}
+
+/// Draws the glyph for `code` unless it is there already. Returns whether the font has it. For a
+/// character it lacks, the face keeps glyph 0, the box fonts draw in its place. A damaged outline
+/// is kept blank.
+pub fn Face.load(mut f: Face, font: Font, code: u32) -> bool {
+    let gid = font.glyph_index(code)
+    if !f.places.contains(code) {
+        let mask = font.rasterize(gid ?? 0, f.px) catch { _ => Mask.empty() }
+        let advance = font.advance(gid ?? 0).to_f64() * f.px / font.units_per_em.to_f64()
+        f.places.insert(code, f.glyphs.len())
+        f.glyphs.push(Glyph { mask: move mask, advance })
+    }
+    gid is .Some(_)
+}
+
+/// Draws glyph `gid` and keeps it as `code`, which is any number the caller does not use for a character.
+pub fn Face.load_glyph(mut f: Face, font: Font, code: u32, gid: u64) {
+    if f.places.contains(code) { return }
+    let mask = font.rasterize(gid, f.px) catch { _ => Mask.empty() }
+    f.places.insert(code, f.glyphs.len())
+    f.glyphs.push(Glyph { mask: move mask, advance: font.advance(gid).to_f64() * f.px / font.units_per_em.to_f64() })
+}
+
+/// Whether a glyph, or the box that stands for it, was loaded for `code`.
+pub fn Face.has(f: Face, code: u32) -> bool { f.places.contains(code) }
+
+/// Like [[Face.load]] with another font, for characters the main one lacks: the glyph is centred in
+/// `room` pixels, smaller when it would not fit. Does nothing when `font` lacks it too.
+pub fn Face.load_in(mut f: Face, font: Font, code: u32, room: f64) -> bool {
+    let .Some(gid) = font.glyph_index(code) else { return false }
+    if f.places.contains(code) { return true }
+    let natural = font.advance(gid).to_f64() * f.px / font.units_per_em.to_f64()
+    let shrink = if natural > room { room / natural } else { 1.0 }
+    let mask = font.rasterize(gid, f.px * shrink) catch { _ => Mask.empty() }
+    mask.left += std.f64.round((room - natural * shrink) / 2.0).to_i64()
+    f.places.insert(code, f.glyphs.len())
+    f.glyphs.push(Glyph { mask: move mask, advance: room })
+    true
+}
+
+/// Loads every character of `text`. Returns whether the font has them all.
+pub fn Face.load_text(mut f: Face, font: Font, text: str) -> bool {
+    let all = true
+    for code in text.chars() {
+        if !f.load(font, code) { all = false }
+    }
+    all
+}
+
+/// The glyph for `code`. Traps when it was not loaded, rather than leave a character out unnoticed.
+pub fn Face.glyph(f: Face, code: u32) -> view Glyph { f.glyphs[f.places.lookup(code) ?? f.glyphs.len()] }
+
+/// How wide `text` is, in pixels. Its characters must be loaded.
+pub fn Face.width(f: Face, text: str) -> f64 {
+    let w = 0.0
+    for code in text.chars() { w += f.glyph(code).advance }
+    w
+}

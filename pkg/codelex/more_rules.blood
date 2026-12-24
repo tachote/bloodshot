@@ -1,0 +1,214 @@
+namespace codelex
+
+/// The languages of [[rules_for]] that come up less often.
+priv fn more_rules(language: str) -> Rules {
+    match language {
+        "ada" => Rules {
+            line_comments: ["--"], block_open: "", quotes: "\"", ignore_case: true,
+            ..table("abort abs abstract accept access aliased all and array at begin body case constant declare delay delta digits do else elsif end entry exception exit for function generic goto if in interface is limited loop mod new not null of or others out overriding package pragma private procedure protected raise range record rem renames requeue return reverse select separate some subtype synchronized tagged task terminate then type until use when while with xor", "integer float boolean character string natural positive duration", "true false")
+        },
+        "abap" => Rules {
+            line_comments: ["\""], block_open: "", quotes: "'|", name_signs: "-", ignore_case: true,
+            ..table("append as assign at begin by call case catch check class clear concatenate continue create data default define definition delete describe do else elseif end endcase endclass endif endinterface endloop endmethod endtry endwhile exception exit export exporting field-symbols final for form from function if implementation import importing in include inherit inheriting insert interface into is join like loop message method methods modify module move new not object of on or order perform private protected public raise raising read ref report return returning select set sort split structure table tables then to try type types up update using value when where while with write", "i c n d t p f string xstring", "abap_true abap_false space initial")
+        },
+        "actionscript" => Rules {
+            ..table("as break case catch class const continue default delete do dynamic each else extends false final finally for function get if implements import in include instanceof interface internal is namespace native new override package private protected public return set static super switch this throw try typeof use var while with", "Array Boolean Date int Number Object String uint Vector void XML", "true false null undefined NaN Infinity")
+        },
+        "apex" => Rules {
+            quotes: "'", ignore_case: true, at_names: true,
+            ..table("abstract after and as before break bulk by catch class continue delete do else enum extends final finally for from future get global if implements in insert instanceof interface limit merge new not on or order override private protected public return select set sharing static super switch testmethod this throw transient trigger try undelete update upsert virtual webservice when where while with without", "blob boolean date datetime decimal double id integer list long map object sobject string time void", "true false null")
+        },
+        "applescript" => Rules {
+            line_comments: ["--", "#"], block_open: "(*", block_close: "*)", quotes: "\"", ignore_case: true, plain_words: true,
+            ..table("about above after against and apart around as aside at back before beginning behind below beneath beside between but by considering contain contains continue copy does eighth else end equal equals error every exit fifth first for fourth from front get given global if ignoring in instead into is it its last local me middle mod my ninth not of on onto or out over prop property put ref reference repeat return returning script second set seventh since sixth some tell tenth that the then third through thru timeout times to transaction try until where while whose with without", "text integer real number list record boolean date file alias application", "true false missing value pi tab")
+        },
+        "autohotkey" => Rules {
+            line_comments: [";"], quotes: "\"'", ignore_case: true, directives: true,
+            ..table("and as break case catch class continue default else extends finally for global goto if in is local loop new not or return static super switch this throw try until while", "", "true false unset")
+        },
+        "ballerina" => Rules {
+            line_comments: ["//", "#"], block_open: "", quotes: "\"", raw_quotes: "`", at_names: true,
+            ..table("abort as break check checkpanic class client commit const continue distinct do else enum external fail final flush foreach fork from function if import in is isolated join let limit listener lock match new object on order outer panic private public readonly record remote resource retry return returns rollback select service source start table transaction transactional trap type typeof var wait where while worker xmlns", "any anydata boolean byte decimal error float future handle int json map never stream string typedesc xml", "true false null")
+        },
+        "batch" => Rules {
+            line_comments: ["::", "rem ", "REM ", "@rem ", "@REM "], block_open: "", quotes: "\"", ignore_case: true, commands: true, plain_words: true,
+            ..table("call do else endlocal exist exit for goto if in not pause set setlocal shift defined errorlevel equ neq lss leq gtr geq", "", "on off nul")
+        },
+        "cairo" => Rules {
+            quotes: "\"'", directives: true,
+            ..table("as assert break const continue else enum extern fn for if impl implicits in let loop match mod mut nopanic of pub ref return self static struct super trait type use while", "felt252 bool u8 u16 u32 u64 u128 u256 usize i8 i16 i32 i64 i128 ByteArray Array Option Result ContractAddress", "true false")
+        },
+        "chapel" => Rules {
+            ..table("align as atomic begin borrowed break by catch class cobegin coforall config const continue defer delete dmapped do domain else enum except export extern for forall foreach forwarding if implements import in index init inline inout iter label lambda let local locale module new noinit on only operator otherwise out override owned param private proc prototype public record reduce ref require return scan select serial shared single sparse subdomain sync then this throw throws try type union unmanaged use var when where while with yield zip", "bool bytes complex imag int nothing real string uint void", "true false nil none")
+        },
+        "cobol" => Rules {
+            line_comments: ["*>"], block_open: "", name_signs: "-", ignore_case: true, plain_words: true,
+            ..table("accept add advancing after all and assign author before by call close compute configuration control count data date delete delimited depending display divide division else end end-call end-evaluate end-if end-perform end-read end-string end-write environment evaluate exit fd file file-control from function giving go goback identification if initialize input input-output inspect into is key line linkage line-sequential local-storage merge move multiply not number occurs of on open or organization output perform pic picture procedure program program-id read record redefines release remainder replacing return rewrite rounded run search section select sequential set size sort start status stop string subtract tallying than then through thru time times to until unstring upon use using value values varying when with working-storage write", "binary comp comp-1 comp-2 comp-3 comp-5 packed-decimal", "zero zeros zeroes space spaces high-value high-values low-value low-values quote quotes null true false")
+        },
+        "coffeescript" => Rules {
+            line_comments: ["#"], block_open: "###", block_close: "###", triple: true, dollar_names: true, at_names: true,
+            ..table("and async await break by case catch class continue default delete do else export extends finally for from function if import in instanceof is isnt let new not of or return super switch then this throw try typeof unless until when while yield", "", "true false null undefined yes no on off")
+        },
+        "cypher" => Rules {
+            quotes: "\"'", raw_quotes: "`", ignore_case: true, dollar_names: true,
+            ..table("all and any as asc ascending by call case contains create delete desc descending detach distinct else end ends exists foreach in is limit load csv match merge none not on optional or order remove return set single skip starts then union unwind using when where with xor yield constraint index drop", "", "true false null")
+        },
+        "dhall" => Rules {
+            line_comments: ["--"], block_open: "{-", block_close: "-}", quotes: "\"", name_signs: "-/",
+            ..table("as assert else forall if in let merge missing then toMap using with", "Bool Bytes Date Double Integer Kind List Location Natural Optional Sort Text Time TimeZone Type", "True False None Some")
+        },
+        "elm" => Rules {
+            line_comments: ["--"], block_open: "{-", block_close: "-}", triple: true,
+            ..table("alias as case effect else exposing if import in infix let module of port subscription then type where", "Bool Char Cmd Float Html Int List Maybe Msg Result String Sub", "True False Nothing Just Ok Err")
+        },
+        "fennel" => Rules {
+            line_comments: [";"], block_open: "", quotes: "\"", symbols: true, lists: true, name_signs: "-?!*><=+/.",
+            ..table("accumulate and case collect comment do doc doto each eval-compiler faccumulate fcollect fn for global hashfn icollect if import-macros include lambda length let local lua macro macrodebug macros match not not= or partial pick-args pick-values quote require-macros set set-forcibly! tset values var when while with-open", "", "true false nil")
+        },
+        "forth" => Rules {
+            line_comments: ["\\ "], block_open: "( ", block_close: ")", quotes: "", name_signs: "-?!@+*/=<>'.", ignore_case: true, plain_words: true,
+            ..table("variable constant value create does> if else then begin until while repeat again do ?do loop +loop leave unloop exit recurse case of endof endcase immediate postpone literal to allot cells here", "dup drop swap over rot nip tuck pick roll emit cr type key accept", "true false")
+        },
+        "gdscript" => Rules {
+            line_comments: ["#"], block_open: "", quotes: "\"'", triple: true, at_names: true, dollar_names: true,
+            ..table("and as assert await break breakpoint class class_name const continue elif else enum extends for func if in is match not or pass preload return self setget signal static super var when while yield", "bool int float void String StringName Vector2 Vector2i Vector3 Vector3i Color Array Dictionary Node Node2D Node3D NodePath Resource Transform2D Transform3D Variant", "true false null PI TAU INF NAN")
+        },
+        "gherkin" => Rules {
+            line_comments: ["#"], block_open: "", quotes: "\"'", triple: true, at_names: true, plain_words: true,
+            ..table("Feature Background Scenario Outline Examples Rule Given When Then And But", "", "")
+        },
+        "graphviz" => Rules {
+            line_comments: ["//", "#"], quotes: "\"", ignore_case: true,
+            ..table("digraph edge graph node strict subgraph", "", "true false")
+        },
+        "haxe" => Rules {
+            directives: true, at_names: true,
+            ..table("abstract break case cast catch class continue default do dynamic else enum extends extern final for function if implements import in inline interface macro new operator overload override package private public return static super switch this throw try typedef untyped using var while", "Array Bool Dynamic Float Int Map String Void", "true false null")
+        },
+        "idris" => Rules {
+            line_comments: ["--"], block_open: "{-", block_close: "-}", triple: true, name_signs: "'",
+            ..table("auto case constructor covering data default do else export failing forall if impossible implementation implicit import in infix infixl infixr interface let module mutual namespace of parameters partial prefix private proof public record rewrite then total using where with", "Bool Char Double Int Integer List Maybe Nat String Type Vect", "True False Nothing Just")
+        },
+        "janet" => Rules {
+            line_comments: ["#"], block_open: "", quotes: "\"", raw_quotes: "`", symbols: true, lists: true, name_signs: "-?!*><=+/.",
+            ..table("and as-macro break case catseq comment compif comptime cond coro def def- default defer defmacro defmacro- defn defn- do each eachk eachp edefer fiber/new fn for forever forv generate if if-let if-not if-with import label let loop macex match not or prompt protect quasiquote quote repeat seq set short-fn splice tabseq try unless unquote upscope use var varfn when when-let when-with while with with-dyns with-syms", "", "true false nil")
+        },
+        "just" => Rules {
+            line_comments: ["#"], block_open: "", raw_quotes: "`", targets: true,
+            ..table("alias else export if import mod set", "", "")
+        },
+        "kdl" => Rules {
+            line_comments: ["//", "/-"], quotes: "\"", name_signs: "-", commands: true, plain_words: true,
+            ..table("node", "", "true false null")
+        },
+        "lean" => Rules {
+            line_comments: ["--"], block_open: "/-", block_close: "-/", quotes: "\"", at_names: true, name_signs: "'!?",
+            ..table("abbrev at attribute axiom by calc case class constructor def deriving do else end example exact extends for from fun have if import in inductive infix instance intro lemma let macro match mut mutual namespace noncomputable notation obtain open opaque partial private protected return rfl rw section show simp structure suffices syntax termination_by then theorem universe unless variable where while with", "Bool Char Fin Float Int IO List Nat Option Prop Sort String Type Unit", "true false none some True False")
+        },
+        "llvm" => Rules {
+            line_comments: [";"], block_open: "", quotes: "\"", at_names: true, name_signs: ".",
+            ..table("add alloca and ashr attributes bitcast br call declare define div eq exact extractvalue fadd fcmp fdiv fence fmul fneg fpext fptosi fptrunc freeze frem fsub getelementptr global icmp inbounds indirectbr insertvalue inttoptr invoke landingpad load lshr module mul ne nsw nuw or phi ptrtoint resume ret sdiv select sext sge sgt shl sitofp sle slt source_filename srem store sub switch target tail trunc type udiv uge ugt uitofp ule ult unreachable urem xor zext private constant unnamed_addr align internal external", "i1 i8 i16 i32 i64 i128 half float double void ptr label metadata token x", "true false null undef poison zeroinitializer")
+        },
+        "mermaid" => Rules {
+            line_comments: ["%%"], block_open: "", quotes: "\"", plain_words: true,
+            ..table("activate actor alt and as autonumber break class classDef classDiagram click critical deactivate direction else end erDiagram flowchart gantt gitGraph graph journey loop mindmap note Note opt over par participant pie rect section sequenceDiagram state stateDiagram stateDiagram-v2 style subgraph timeline title", "TB TD BT RL LR", "")
+        },
+        "move" => Rules {
+            quotes: "\"", directives: true,
+            ..table("abort acquires as assert break const continue copy else entry enum friend fun has if invariant let loop macro match module move mut native phantom public return script spec struct use while", "address bool signer u8 u16 u32 u64 u128 u256 vector", "true false")
+        },
+        "nushell" => Rules {
+            line_comments: ["#"], block_open: "", raw_quotes: "`", dollar_names: true, name_signs: "-", commands: true, plain_words: true,
+            ..table("alias break catch const continue def do else export extern false for from hide if in let loop match module mut not null or overlay return source try use where while and", "any binary bool cell-path closure date directory duration error filesize float int list nothing number path range record string table", "true false null")
+        },
+        "pony" => Rules {
+            quotes: "\"'", triple: true,
+            ..table("actor addressof as be box break class compile_error compile_intrinsic consume continue delegate digestof do else elseif embed end error for fun if ifdef iftype in interface is isnt iso let match new not object of primitive recover ref repeat return struct tag then this trait trn try type until use val var where while with xor and or", "Array Bool Env F32 F64 I32 I64 None String U8 U16 U32 U64 USize", "true false")
+        },
+        "prolog" => Rules {
+            line_comments: ["%"], quotes: "\"'",
+            ..table("is mod rem not dynamic discontiguous module use_module initialization assert asserta assertz retract findall bagof setof forall", "", "true false fail nil")
+        },
+        "promql" => Rules {
+            line_comments: ["#"], block_open: "",
+            ..table("and by bool group_left group_right ignoring offset on or unless without atan2", "", "inf nan")
+        },
+        "puppet" => Rules {
+            line_comments: ["#"], block_open: "", dollar_names: true, ignore_case: false,
+            ..table("and application attr case class consumes default define else elsif environment import in inherits node or private produces site type unless if include require contain", "Any Array Boolean Hash Integer Optional String Variant Enum", "true false undef present absent")
+        },
+        "purescript" => Rules {
+            line_comments: ["--"], block_open: "{-", block_close: "-}", triple: true, name_signs: "'",
+            ..table("ado as case class data derive do else false forall foreign hiding if import in infix infixl infixr instance let module newtype of then type where", "Array Boolean Char Effect Either Int Maybe Number String Unit", "true false Nothing Just Left Right")
+        },
+        "qml" => Rules {
+            raw_quotes: "`",
+            ..table("alias as async await break case catch class component const continue default delete do else enum export extends finally for function if import in instanceof let new of on pragma property readonly required return signal static super switch this throw try typeof var while with yield", "bool color date double font int list point real rect size string url variant", "true false null undefined")
+        },
+        "raku" => Rules {
+            line_comments: ["#"], block_open: "", dollar_names: true, name_signs: "-", at_names: true,
+            ..table("and augment but class constant default die do does else elsif emit enum for gather given grammar has if is last let loop make method module multi my need next no not of only or orwith our out proto react redo regex repeat require return returns role rule self slip state sub submethod subset supply take temp token try unit unless until use when whenever where while with without", "Any Array Bool Hash Int Mu Nil Num Rat Str UInt", "True False Inf NaN")
+        },
+        "reason" => Rules {
+            quotes: "\"",
+            ..table("and as assert begin class constraint do done downto else end exception external for fun functor if in include inherit initializer lazy let method module mutable new nonrec object of open or private pub rec sig struct switch then to try type val virtual when while with", "array bool char float int list option string unit", "true false None Some Ok Error")
+        },
+        "rego" => Rules {
+            line_comments: ["#"], block_open: "", raw_quotes: "`",
+            ..table("as contains default else every if import in not package some with", "", "true false null")
+        },
+        "rescript" => Rules {
+            raw_quotes: "`", at_names: true,
+            ..table("and as assert async await catch constraint else exception export external for if import in include lazy let module mutable of open private rec switch to try type when while", "array bool char float int option promise string unit", "true false None Some Ok Error")
+        },
+        "robot" => Rules {
+            line_comments: ["#"], block_open: "", quotes: "", dollar_names: true, plain_words: true,
+            ..table("Settings Variables Test Cases Keywords Tasks Library Resource Documentation Suite Setup Teardown Template Tags Arguments Return RETURN IF ELSE END FOR IN RANGE WHILE TRY EXCEPT FINALLY", "", "")
+        },
+        "smalltalk" => Rules {
+            line_comments: [], block_open: "\"", block_close: "\"", quotes: "'", directives: false,
+            ..table("self super thisContext", "", "true false nil")
+        },
+        "sparql" => Rules {
+            line_comments: ["#"], block_open: "", ignore_case: true, dollar_names: true,
+            ..table("a add as asc ask base bind by clear construct copy count create data default delete desc describe distinct drop exists filter from graph group having in insert into limit load minus move named not offset optional order prefix reduced select separator service silent to undef union using values where with", "", "true false")
+        },
+        "stata" => Rules {
+            line_comments: ["//", "*"], quotes: "\"", commands: true, plain_words: true,
+            ..table("by bysort capture display do drop egen else end estimates foreach forvalues generate gen global if in keep local merge program quietly regress rename replace return save set sort summarize tabulate use using while with", "byte int long float double str", "")
+        },
+        "thrift" => Rules {
+            line_comments: ["//", "#"],
+            ..table("async const cpp_include enum exception extends include namespace oneway optional required service struct throws typedef union", "binary bool byte double i8 i16 i32 i64 list map set string uuid void", "true false")
+        },
+        "twig" => Rules {
+            line_comments: [], block_open: "{#", block_close: "#}", plain_words: true,
+            ..table("and apply as assign block call capture case do elif else elseif elsif embed endapply endblock endcall endcapture endcase endfor endif endmacro endset endunless extends filter for from if import in include is macro not or raw set unless when with without", "", "true false none null loop")
+        },
+        "typst" => Rules {
+            directives: false, quotes: "\"", raw_quotes: "`", name_signs: "-", plain_words: true,
+            ..table("and as auto break context continue else for if import in include let not or return set show while", "", "true false none auto")
+        },
+        "vala" => Rules {
+            triple: true, directives: true, at_names: true,
+            ..table("abstract as async base break case catch class const construct continue default delegate delete do dynamic else ensures enum errordomain extern finally for foreach get global if in inline interface internal is lock namespace new out override owned params private protected public ref requires return set signal sizeof static struct super switch this throw throws try typeof unowned using value var virtual volatile weak while yield", "bool char double float int int64 long short size_t string uchar uint uint64 ulong unichar ushort void", "true false null")
+        },
+        "wasm" => Rules {
+            line_comments: [";;"], block_open: "(;", block_close: ";)", quotes: "\"", lists: true, name_signs: ".", dollar_names: true,
+            ..table("module func param result local global memory table elem data export import type start mut block loop if then else end call call_indirect br br_if br_table return drop select unreachable nop", "i32 i64 f32 f64 v128 funcref externref", "")
+        },
+        "wolfram" => Rules {
+            line_comments: [], block_open: "(*", block_close: "*)", quotes: "\"",
+            ..table("Module Block With If Which Switch Do For While Table Function Return Break Continue Throw Catch Set SetDelayed Rule RuleDelayed", "", "True False Null Pi E I Infinity None All Automatic")
+        },
+        "xquery" => Rules {
+            line_comments: [], block_open: "(:", block_close: ":)", dollar_names: true, name_signs: "-",
+            ..table("and as ascending at attribute base-uri by case cast castable catch collation comment construction context copy-namespaces declare default descendant descending div document element else empty every except external following for function group idiv if import in instance intersect is item let mod module namespace of option or order parent preserve return satisfies schema self some stable text then to treat try tumbling typeswitch union validate variable version where xquery", "", "")
+        },
+        "yang" => Rules {
+            name_signs: "-", commands: false,
+            ..table("anydata anyxml argument augment base belongs-to bit case choice config contact container default description deviate deviation enum error-message extension feature fraction-digits grouping identity if-feature import include input key leaf leaf-list length list mandatory max-elements min-elements module must namespace notification ordered-by organization output path pattern prefix presence range reference refine require-instance revision revision-date rpc status submodule type typedef unique units uses value when yang-version", "binary bits boolean decimal64 empty enumeration identityref instance-identifier int8 int16 int32 int64 leafref string uint8 uint16 uint32 uint64 union", "true false current")
+        },
+        _ => table("", "", ""),
+    }
+}

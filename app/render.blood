@@ -1,0 +1,749 @@
+namespace bloodshot
+
+pub struct Shot {
+    pub title: str
+    pub caption: str
+    pub theme: Theme
+    pub page: Page
+    /// Space around the window, before scaling, or `.None` for the usual one.
+    pub padding: Option<u64>
+    /// Half-size steps: 2 draws for a high-density screen.
+    pub scale: u64
+    pub window: bool
+    pub tab: bool
+    pub numbers: bool
+    pub shadow: bool
+    /// Fade the lines without a mark.
+    pub focus: bool
+    /// Say how many lines were left out and how many regions are hidden.
+    pub footnote: bool
+    /// Join signs such as `->` when the font does.
+    pub ligatures: bool
+    /// Cells per row, or `.None` to wrap only what does not fit.
+    pub wrap: Option<u64>
+    pub marks: Vec<Region>
+    pub redactions: Vec<Region>
+}
+
+/// A picture laid out and ready to paint, whole or a band at a time.
+pub struct Drawing {
+    pub width: u64
+    pub height: u64
+    pub marks: Vec<Box>
+    pub redactions: Vec<Box>
+    pub warnings: Vec<str>
+    priv source: Source
+    priv shot: Shot
+    priv rows: Vec<Placed>
+    priv code: Face
+    priv small: Face
+    priv icons: Face
+    priv win: paint.Rect
+    priv bar: i64
+    priv gutter: i64
+    priv code_x: i64
+    priv line_h: i64
+    priv tab_chrome: i64
+    priv note: str
+    priv note_h: i64
+    priv caption: Vec<str>
+    priv z: Scale
+    priv margin: i64
+    priv tab_h: i64
+    /// How far a glyph may reach out of its row.
+    priv overhang: i64
+}
+
+// Sizes in pixels at scale 2, the usual one. They follow taker's, which are laid out for a 2x screen.
+const CODE_PX: f64 = 26.0
+const SMALL_PX: f64 = 20.0
+const ICON_PX: f64 = 22.0
+const LINE_HEIGHT: f64 = 1.4
+const PAD_X: i64 = 32
+const PAD_Y: i64 = 20
+const TAB_BAR: i64 = 38
+const TAB_PAD: i64 = 14
+const TAB_GAP: i64 = 8
+const GUTTER_LEFT: i64 = 16
+const GUTTER_RIGHT: i64 = 20
+const CODE_GAP: i64 = 16
+const GAP_ROW: i64 = 30
+const MARGIN: i64 = 28
+/// A page the caller chose is there to be seen.
+const WIDE_MARGIN: i64 = 96
+const CORNER: i64 = 10
+const MARK_CORNER: i64 = 4
+const MARK_PAD: i64 = 3
+const MARK_BAR: i64 = 4
+const MARK_BORDER: i64 = 2
+const WINDOW_BAR: i64 = 46
+const MIN_CELLS: u64 = 20
+const MAX_WIDTH: i64 = 2400
+/// Browsers stop decoding a little past this height.
+const MAX_HEIGHT: i64 = 32_000
+/// Rows of pixels painted at a time above and below the code.
+const BAND: i64 = 48
+const CLOSE: u32 = 0xF00D
+const ICON_PROBE: u32 = 0xF07D3
+/// How far below the window its deeper shadow falls.
+priv const DROP: i64 = 26
+/// How far `--focus` takes a line toward the background.
+const FADE: f64 = 0.68
+
+/// Turns the sizes above into pixels.
+@derive(Copy)
+struct Scale { k: f64 }
+
+/// `n` scaled. What is there stays at least a pixel thick.
+@inline
+fn Scale.px(z: Scale, n: i64) -> i64 { if z.k == 1.0 || n == 0 { n } else { std.num.max(std.f64.round(n.to_f64() * z.k).to_i64(), 1) } }
+
+@inline
+fn Scale.f(z: Scale, n: i64) -> f64 { z.px(n).to_f64() }
+
+@derive(Copy)
+priv enum Row {
+    Gap(u64)
+    /// Cells `from..to` of a line. Rows after the first of a wrapped line have `from > 0`.
+    Text { line: u64, from: u64, to: u64 }
+}
+
+/// A row and its place in the picture.
+@derive(Copy)
+priv struct Placed { row: Row, y0: i64, y1: i64, marked: bool, redacted: bool, change: Change }
+
+/// Where a mark or a redaction falls, in the picture's pixels.
+@derive(Copy, Eq)
+pub struct Box { pub x0: i64, pub x1: i64, pub y0: i64, pub y1: i64 }
+
+priv fn rows_of(source: Source, shown: [Shown], wrap: Option<u64>, redactions: [Region]) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for s in shown {
+        match s {
+            .Gap(n) => out.push(.Gap(n)),
+            .Line(i) => {
+                let n = source.lines[i].cells.len()
+                let from: u64 = 0
+                if wrap is .Some(w) {
+                    while n - from > w {
+                        let to = break_at(source.lines[i], from, w, redactions)
+                        out.push(.Text { line: i, from, to })
+                        from = to
+                    }
+                }
+                out.push(.Text { line: i, from, to: n })
+            }
+        }
+    }
+    move out
+}
+
+/// Where to end a row that starts at `from` and has room for `w` cells: after a space in its second half,
+/// or else where the room ends, without splitting a wide character.
+fn break_at(l: Line, from: u64, w: u64, redactions: [Region]) -> u64 {
+    let end = from + w
+    let to = end
+    while to > from + w / 2 {
+        // A space inside a redaction would tell where the words of the secret end.
+        if l.cells[to - 1].code == ' ' && !is_redacted(redactions, l.number, to - 1) { return to }
+        to -= 1
+    }
+    if l.cells[end].code == REST { end - 1 } else { end }
+}
+
+priv fn rect(x0: i64, y0: i64, x1: i64, y1: i64) -> paint.Rect { paint.Rect { x0, y0, x1, y1 } }
+
+/// Joins boxes that touch: first along a row, then down the rows when they span the same columns.
+priv fn joined(move boxes: Vec<Box>) -> Vec<Box> {
+    boxes.sort_by { a, b => if a.y0 != b.y0 { a.y0.cmp(b.y0) } else { a.x0.cmp(b.x0) } }
+    let wide: Vec<Box> = []
+    for b in boxes {
+        let n = wide.len()
+        if n > 0 && wide[n - 1].y0 == b.y0 && b.x0 <= wide[n - 1].x1 {
+            wide[n - 1].x1 = std.num.max(wide[n - 1].x1, b.x1)
+        } else {
+            wide.push(b)
+        }
+    }
+    let out: Vec<Box> = []
+    for b in wide {
+        let above: Option<u64> = .None
+        for i in 0..out.len() {
+            if out[i].x0 == b.x0 && out[i].x1 == b.x1 && out[i].y1 == b.y0 { above = .Some(i) }
+        }
+        if above is .Some(i) { out[i].y1 = b.y1 } else { out.push(b) }
+    }
+    move out
+}
+
+/// Splits a caption into lines of at most `cells` characters, at spaces when it can.
+priv fn wrap_words(text: str, cells: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let line: str = ""
+    let used: u64 = 0
+    for word in text.split(" ") {
+        let n = text_cells(word)
+        if used > 0 && used + 1 + n > cells {
+            out.push(line.clone())
+            line = ""
+            used = 0
+        }
+        if used > 0 {
+            line.push(" ")
+            used += 1
+        }
+        line.push(word)
+        used += n
+    }
+    if used > 0 { out.push(move line) }
+    move out
+}
+
+priv fn footnote(source: Source, shown: [Shown], redactions: u64) -> str {
+    let visible: u64 = 0
+    for s in shown {
+        if s is .Line(_) { visible += 1 }
+    }
+    let out: str = ""
+    if visible < source.lines.len() { out.push("$visible of ${source.lines.len()} lines") }
+    if redactions > 0 {
+        if !out.is_empty() { out.push(" · ") }
+        let s = if redactions == 1 { "" } else { "s" }
+        out.push("$redactions region$s redacted")
+    }
+    move out
+}
+
+/// Lays out the `shown` lines of `source`, to be drawn with `fonts`: the first one, and the others for
+/// what it lacks.
+pub fn arrange(move source: Source, shown: [Shown], move shot: Shot, fonts: Fonts) -> Drawing fails { Failure } {
+    let warnings: Vec<str> = []
+    let z = Scale { k: shot.scale.to_f64() / 2.0 }
+    let code = Face.new(fonts.list[0], CODE_PX * z.k, 'M')
+    let small = Face.new(fonts.list[0], SMALL_PX * z.k, 'M')
+    let icons = Face.new(icon_font()?, ICON_PX * z.k, ICON_PROBE)
+    if fonts.list[0].advance(fonts.list[0].glyph_index('i') ?? 0) != fonts.list[0].advance(fonts.list[0].glyph_index('M') ?? 0) {
+        warnings.push("the font is not monospaced, so its letters are spaced unevenly")
+    }
+
+    let digits = "${source.lines[source.lines.len() - 1].number}".len().to_i64()
+    let gutter = if shot.numbers { z.px(GUTTER_LEFT) + digits * code.advance + z.px(GUTTER_RIGHT) } else { z.px(CODE_GAP) }
+    // Room for the signs of the lines the caller calls added or deleted.
+    let signs = source.language != "diff" && source.lines.view_of().any({ l => !(l.change is .None) })
+    let code_x = gutter + 1 + z.px(CODE_GAP) + if signs { code.advance } else { 0 }
+    let max_width = z.px(MAX_WIDTH)
+    let fits = ((max_width - code_x - z.px(PAD_X)) / code.advance).to_u64()
+    let widest: u64 = MIN_CELLS
+    for s in shown {
+        if s is .Line(i) { widest = std.num.max(widest, source.lines[i].cells.len()) }
+    }
+    let wrap: Option<u64> = .None
+    if shot.wrap is .Some(w) {
+        wrap = .Some(std.num.min(std.num.max(w, MIN_CELLS), fits))
+    } else if widest > fits {
+        wrap = .Some(fits)
+        warnings.push("lines longer than $fits columns are wrapped: they would pass ${max_width}px")
+    }
+    let rows = rows_of(source, shown, wrap, shot.redactions)
+    let cells = std.num.min(widest, wrap ?? widest)
+
+    let line_h = ((code.ascent + code.descent).to_f64() * LINE_HEIGHT).to_i64()
+    let tab_chrome = (z.px(TAB_PAD) + icons.advance + z.px(TAB_GAP)) * 2
+    let tab_need = if shot.tab { tab_chrome + code.width(shot.title) } else { 0 }
+    let tab_h = if shot.tab { z.px(TAB_BAR) } else { 0 }
+    let gap_h = z.px(GAP_ROW)
+    let width = std.num.min(max_width, std.num.max(code_x + cells.to_i64() * code.advance + z.px(PAD_X), tab_need))
+    let height = tab_h + z.px(PAD_Y) * 2
+    for r in rows { height += if r is .Gap(_) { gap_h } else { line_h } }
+    let bar = if shot.window { z.px(WINDOW_BAR) } else { 0 }
+
+    let margin = if shot.padding is .Some(p) { (p.to_f64() * z.k).to_i64() } else { z.px(if shot.page is .Theme { MARGIN } else { WIDE_MARGIN }) }
+    let win = rect(margin, margin, margin + width, margin + bar + height)
+    let placed: Vec<Placed> = []
+    let mark_boxes: Vec<Box> = []
+    let redact_boxes: Vec<Box> = []
+    let y = win.y0 + bar + tab_h + z.px(PAD_Y)
+    for r in rows {
+        let y1 = y + if r is .Gap(_) { gap_h } else { line_h }
+        let marked = false
+        let redacted = false
+        let change: Change = .None
+        if r is .Text { line, from, to } {
+            let number = source.lines[line].number
+            change = source.lines[line].change
+            for m in shot.marks {
+                if m.line != number { continue }
+                if m.whole {
+                    mark_boxes.push(Box { x0: win.x0 + z.px(MARK_BAR), x1: win.x1 - z.px(12), y0: y, y1 })
+                    marked = true
+                } else if span_box(m, from, to, win.x0 + code_x, code.advance, z.px(MARK_PAD), y, y1) is .Some(b) {
+                    mark_boxes.push(b)
+                    marked = true
+                }
+            }
+            for m in shot.redactions {
+                if m.line != number { continue }
+                redacted = true
+                if span_box(m, from, to, win.x0 + code_x, code.advance, z.px(MARK_PAD), y, y1) is .Some(b) { redact_boxes.push(b) }
+            }
+        }
+        placed.push(Placed { row: r, y0: y, y1, marked, redacted, change })
+        y = y1
+    }
+    let marks = joined(move mark_boxes)
+    let redactions = joined(move redact_boxes)
+
+    // The footnote and the caption sit under the window: they are about the picture, not in it.
+    let outer_w = width + margin * 2
+    let note = if shot.footnote { footnote(source, shown, redactions.len()) } else { "" }
+    let caption = wrap_words(shot.caption, ((width - z.px(GUTTER_LEFT) * 2) / code.advance).to_u64())
+    let note_h = if note.is_empty() { 0 } else { small.ascent + small.descent + z.px(16) }
+    let caption_h = if caption.len() == 0 { 0 } else { caption.len().to_i64() * line_h + z.px(12) }
+    let outer_h = margin * 2 + bar + height + note_h + caption_h
+    if outer_h > MAX_HEIGHT {
+        fail bad_input("the image would be ${outer_h}px tall, past the ${MAX_HEIGHT}px a browser opens", "Draw fewer lines with `-n <from>-<to>`, or only the marked ones with `-m \"<text>\" -c 4`")
+    }
+    if outer_h > 8000 { warnings.push("the image is ${outer_h}px tall: --lines or --context would make it readable") }
+
+    let d = Drawing {
+        width: outer_w.to_u64(), height: outer_h.to_u64(), marks: move marks, redactions: move redactions, warnings: move warnings,
+        source: move source, shot: move shot, rows: move placed, code: move code, small: move small, icons: move icons,
+        win, bar, gutter, code_x, line_h, tab_chrome, note: move note, note_h, caption: move caption, z, margin, tab_h, overhang: 0,
+    }
+    if d.shot.ligatures { d.join_signs(fonts) }
+    if d.shot.theme.bold | d.shot.theme.italic != 0 { d.dress(fonts) }
+    d.load_glyphs(fonts)?
+    if d.source.invisible > 0 {
+        d.warnings.push("${d.source.invisible} invisible characters (bidi controls, zero-width, control codes) are not drawn")
+    }
+    move d
+}
+
+/// Whether `code` is a sign that code fonts join with others.
+priv fn is_sign(code: u32) -> bool { code > ' ' && code < 127 && !(code >= '0' && code <= '9' || code >= 'A' && code <= 'Z' || code >= 'a' && code <= 'z') }
+
+/// Puts the glyphs of the font's ligatures where signs of one color stand together in a row.
+priv fn Drawing.join_signs(mut d: Drawing, fonts: Fonts) {
+    let styles: [u32; 3] = [0, BOLD, ITALIC]
+    let ligatures = [fonts.styled(s).ligatures() for s in styles]
+    if ligatures[0].is_empty() {
+        d.warnings.push("the font has no ligatures")
+        return
+    }
+    let known: Map<str, Vec<u64>> = Map.new()
+    let changes: Vec<(u64, u64, u32)> = []
+    for p in d.rows {
+        let .Text { line, from, to } = p.row else { continue }
+        let l = d.source.lines[line]
+        // The first column of a diff is not code.
+        let at = if from == 0 && d.source.language == "diff" { std.num.min(1, to) } else { from }
+        while at < to {
+            let tone = l.cells[at].tone
+            let run: str = ""
+            let end = at
+            // A hidden sign must not show in the shape of its neighbors, so it ends the run.
+            while end < to && is_sign(l.cells[end].code) && l.cells[end].tone == tone && !(p.redacted && is_redacted(d.shot.redactions, l.number, end)) {
+                if std.text.Char.check(l.cells[end].code) is .Some(c) { run.push_char(c) }
+                end += 1
+            }
+            if end - at >= 2 {
+                let style = fonts.style(d.shot.theme, tone)
+                let font = fonts.styled(style)
+                let key = "$style $run"
+                if !known.contains(key) {
+                    let gids: Vec<u64> = [font.glyph_index(c) ?? 0 for c in run.chars()]
+                    ligatures[(style >> 24).to_u64()].apply(font, mut gids)
+                    known.insert(key.clone(), move gids)
+                }
+                if known.get_view(key) is .Some(gids) {
+                    for i in 0..gids.len() {
+                        if font.glyph_index(l.cells[at + i].code) != .Some(gids[i]) { changes.push((line, at + i, JOINED + gids[i].to_u32())) }
+                    }
+                }
+            }
+            at = std.num.max(end, at + 1)
+        }
+    }
+    for c in changes { d.source.lines[c.0].cells[c.1].code = c.2 }
+}
+
+/// Asks for bold and italics where the theme has them.
+priv fn Drawing.dress(mut d: Drawing, fonts: Fonts) {
+    for p in d.rows {
+        let .Text { line, from, to } = p.row else { continue }
+        for i in from..to {
+            let cell = d.source.lines[line].cells[i]
+            if cell.code == ' ' || cell.code == REST { continue }
+            let style = fonts.style(d.shot.theme, cell.tone)
+            if style != 0 && glyph_in(fonts.styled(style), cell.code) is .Some(_) { d.source.lines[line].cells[i].code = cell.code + style }
+        }
+    }
+}
+
+/// Draws every glyph the picture needs, warns about the ones the font lacks in the code and finds how
+/// far they reach out of their rows.
+priv fn Drawing.load_glyphs(mut d: Drawing, fonts: Fonts) fails { Failure } {
+    let icon_ttf = Fonts.only(icon_font()?)
+    let _ = d.icons.load(icon_ttf, icon_for(d.shot.title).glyph)
+    let _ = d.icons.load(icon_ttf, CLOSE)
+    d.code.load_text(fonts, "0123456789↩…+-")
+    d.code.load_text(fonts, d.shot.title)
+    for text in d.caption { d.code.load_text(fonts, text) }
+    d.small.load_text(fonts, "…")
+    d.small.load_text(fonts, d.note)
+    if d.shot.window { d.small.load_text(fonts, d.shot.title) }
+    let last: u32 = ' '
+    let seen: Set<u32> = Set.new()
+    for p in d.rows {
+        match p.row {
+            .Gap(n) => d.small.load_text(fonts, gap_label(n)),
+            .Text { line, from, to } => {
+                let l = d.source.lines[line]
+                for i in from..to {
+                    let code = l.cells[i].code
+                    if code == ' ' || code == REST || code == last || seen.contains(code) { continue }
+                    if p.redacted && is_redacted(d.shot.redactions, l.number, i) { continue }
+                    last = code
+                    let _ = seen.insert(code)
+                    if !d.code.load(fonts, code) { d.warnings.push("no font here has U+${hex(code)}: it is drawn as a box") }
+                    let (top, bottom) = d.code.extent(code)
+                    let base = d.code.baseline(0, d.line_h)
+                    d.overhang = std.num.max(d.overhang, std.num.max(0 - base - top, base + bottom - d.line_h))
+                }
+            }
+        }
+    }
+}
+
+/// Paints the rows of the picture that `c` holds. They need no clearing first.
+pub fn Drawing.paint(d: Drawing, mut c: paint.Canvas) { d.paint_on(mut c, .None) }
+
+/// `ground` stands in for a clear page.
+priv fn Drawing.paint_on(d: Drawing, mut c: paint.Canvas, ground: Option<paint.Rgb>) {
+    let under = d.frame(mut c, ground)
+    d.content(mut c)
+    c.stroke_rounded(d.win, d.z.f(CORNER), d.z.f(1), d.shot.theme.border)
+    c.round_corners(under)
+    d.below(mut c)
+}
+
+/// Paints a picture band by band.
+priv struct Painter {
+    ground: Option<paint.Rgb>
+    /// From `steady` to the last row of code, the window is the same on every row of pixels: it is
+    /// painted once here and copied.
+    backdrop: paint.Canvas
+    steady: i64
+    band: paint.Canvas
+}
+
+priv fn Painter.new(d: Drawing, ground: Option<paint.Rgb>) -> Painter {
+    let backdrop = paint.Canvas.new(d.width, 0, paint.BLACK)
+    // The deep shadow takes longer to settle.
+    let steady = std.num.max(d.rows[0].y0, if d.is_deep() { d.win.y0 + d.z.px(DROP) * 2 + d.z.px(CORNER) } else { 0 })
+    backdrop.move_down(steady, 1)
+    let _ = d.frame(mut backdrop, ground)
+    Painter { ground, steady, backdrop: move backdrop, band: paint.Canvas.new(d.width, 0, paint.BLACK) }
+}
+
+priv fn Painter.paint(mut p: Painter, d: Drawing, y: i64, to: i64) {
+    p.band.move_down(y, (to - y).to_u64())
+    // Around a photo no two rows are the same.
+    if y < p.steady || to > d.rows[d.rows.len() - 1].y1 || d.shot.page is .Photo(_) {
+        d.paint_on(mut p.band, p.ground)
+        return
+    }
+    p.band.fill_rows(p.backdrop)
+    d.content(mut p.band)
+    let line = d.z.px(1)
+    p.band.fill(rect(d.win.x0, y, d.win.x0 + line, to), d.shot.theme.border, 1.0)
+    p.band.fill(rect(d.win.x1 - line, y, d.win.x1, to), d.shot.theme.border, 1.0)
+}
+
+/// The picture as a PNG file. Only one band of pixels is ever in memory.
+pub fn Drawing.png(d: Drawing) -> Vec<u8> {
+    let e = if d.is_clear() { flatpng.Encoder.with_alpha(d.width, d.height) } else { flatpng.Encoder.new(d.width, d.height) }
+    d.each_band({ px => e.rows(px) })
+    e.finish()
+}
+
+/// The picture as a lossless WebP file, about a third the size of the PNG.
+pub fn Drawing.webp(d: Drawing) -> Vec<u8> fails { Failure } {
+    if d.width > flatwebp.MAX_SIDE || d.height > flatwebp.MAX_SIDE {
+        fail bad_input("the image would be ${d.height}px tall, and a WebP holds ${flatwebp.MAX_SIDE}px", "Write a .png, or draw fewer lines with `-n <from>-<to>`")
+    }
+    let e = if d.is_clear() { flatwebp.Encoder.with_alpha(d.width, d.height) } else { flatwebp.Encoder.new(d.width, d.height) }
+    d.each_band({ px => e.rows(px) })
+    move e.finish()
+}
+
+/// Whether the page has room for the deeper shadow.
+priv fn Drawing.is_deep(d: Drawing) -> bool { d.shot.shadow && d.margin >= d.z.px(56) }
+
+priv fn Drawing.is_clear(d: Drawing) -> bool { d.shot.page is .Clear }
+
+/// Paints the picture from the top and hands over its pixels in bands, each after a copy of the row before.
+priv fn Drawing.each_band(d: Drawing, take: ([u32]) -> ()) {
+    // What a clear page lets through shows in the difference between a black page and a white one.
+    let clear = d.is_clear()
+    let painters: Vec<Painter> = [Painter.new(d, if clear { .Some(paint.BLACK) } else { .None })]
+    if clear { painters.push(Painter.new(d, .Some(paint.WHITE))) }
+    let merged: Vec<u32> = []
+
+    let end = d.height.to_i64()
+    let first = d.rows[0].y0
+    let y: i64 = 0
+    let next: u64 = 0
+    while y < end {
+        // One band per row, so a glyph never straddles two.
+        let to = if next < d.rows.len() && y == d.rows[next].y0 {
+            next += 1
+            d.rows[next - 1].y1
+        } else {
+            std.num.min(y + BAND, if y < first { first } else { end })
+        }
+        for i in 0..painters.len() { painters[i].paint(d, y, to) }
+        if clear {
+            paint.see_through(painters[0].band.pixels, painters[1].band.pixels, mut merged)
+            take(merged)
+        } else {
+            take(painters[0].band.pixels)
+        }
+        y = to
+    }
+}
+
+/// The page and the empty window. Returns what the window's corners cover.
+priv fn Drawing.frame(d: Drawing, mut c: paint.Canvas, ground: Option<paint.Rgb>) -> paint.Corners {
+    let t = d.shot.theme
+    let z = d.z
+    let win = d.win
+    let corner = z.f(CORNER)
+    match d.shot.page {
+        .Theme => c.fill(c.bounds(), t.canvas, 1.0),
+        .Clear => c.fill(c.bounds(), ground ?? t.canvas, 1.0),
+        .Flat(color) => c.fill(c.bounds(), color, 1.0),
+        .Blend(a, b) => c.fill_across(a, b),
+        .Photo(p) => {
+            c.fill(c.bounds(), t.canvas, 1.0)
+            // The window hides the rest, except for its corners.
+            let r = z.px(CORNER)
+            for part in [
+                rect(0, 0, d.width.to_i64(), win.y0 + r),
+                rect(0, win.y0 + r, win.x0 + r, win.y1 - r),
+                rect(win.x1 - r, win.y0 + r, d.width.to_i64(), win.y1 - r),
+                rect(0, win.y1 - r, d.width.to_i64(), d.height.to_i64()),
+            ] { c.cover(p.picture, d.width, d.height, part) }
+        }
+    }
+    if d.shot.shadow {
+        // Black weighs more on a light page.
+        let k = if paint.luminance(t.canvas) > 0.4 { 0.38 } else { 1.0 }
+        // A page with room shows a deeper one.
+        if d.is_deep() {
+            // Thrown by a smaller shape, so that it fades from the window's lower edge on, with no flat band.
+            let drop = z.px(DROP)
+            let core = rect(win.x0 + drop, win.y0 + drop, win.x1 - drop, win.y1 - drop)
+            c.shadow(core, corner, paint.Shadow { offset: drop, spread: std.f64.min(z.f(92), d.margin.to_f64()), peak: 0.44, power: 2.0 })
+        }
+        c.shadow(win, corner, paint.Shadow { offset: z.px(8), spread: z.f(22), peak: 0.30 * k, power: 3.0 })
+        c.shadow(win, corner, paint.Shadow { offset: z.px(2), spread: z.f(7), peak: 0.22 * k, power: 2.0 })
+    }
+    let under = c.save_corners(win, corner)
+    c.fill(win, t.background, 1.0)
+    let oy = win.y0 + d.bar
+    if d.shot.window && c.shows(win.y0, oy) { d.window_bar(mut c) }
+    if d.shot.tab && c.shows(oy, oy + d.tab_h) { d.tab_bar(mut c, oy) }
+    if d.shot.numbers { c.fill(rect(win.x0 + d.gutter, oy + d.tab_h, win.x0 + d.gutter + z.px(1), win.y1), t.gutter_rule, 1.0) }
+    move under
+}
+
+/// The code, its marks and its redactions.
+priv fn Drawing.content(d: Drawing, mut c: paint.Canvas) {
+    let t = d.shot.theme
+    let win = d.win
+    let z = d.z
+    let code_left = if d.shot.numbers { win.x0 + d.gutter + z.px(1) } else { win.x0 }
+    let mark_corner = z.f(MARK_CORNER)
+    for p in d.rows {
+        if !p.marked || !c.shows(p.y0, p.y1) { continue }
+        c.fill(rect(code_left, p.y0, win.x1, p.y1), t.mark, 0.05)
+        c.fill(rect(win.x0, p.y0, code_left - z.px(1), p.y1), t.mark, 0.16)
+        c.fill(rect(win.x0, p.y0, win.x0 + z.px(MARK_BAR), p.y1), t.mark, 1.0)
+    }
+    for b in d.marks {
+        if c.shows(b.y0, b.y1) { c.fill_rounded(rect(b.x0, b.y0, b.x1, b.y1), mark_corner, t.mark_fill, 1.0) }
+    }
+
+    let diff = d.source.language == "diff"
+    let number_x = win.x0 + d.gutter - z.px(GUTTER_RIGHT)
+    for p in d.rows {
+        if !c.shows(p.y0 - d.overhang, p.y1 + d.overhang) { continue }
+        match p.row {
+            .Gap(n) => d.gap_row(mut c, p.y0, n),
+            .Text { line, from, to } => {
+                let l = d.source.lines[line]
+                let fade = if d.shot.focus && !p.marked { FADE } else { 0.0 }
+                let wash: Option<paint.Rgb> = match p.change { .Added => .Some(t.added), .Deleted => .Some(t.deleted), .None => .None }
+                if wash is .Some(w) && !p.marked { c.fill(rect(code_left, p.y0, win.x1, p.y1), w, 0.12) }
+                let base = d.code.baseline(p.y0, d.line_h)
+                if !d.shot.numbers {
+                    // Nothing to write on the left.
+                } else if from == 0 {
+                    let text = "${l.number}"
+                    d.code.draw(mut c, text, number_x - d.code.width(text), base, paint.mix(if p.marked { t.title } else { t.line_number }, t.background, fade / 2.0))
+                } else {
+                    d.code.draw(mut c, "↩", number_x - d.code.advance, base, paint.readable(t.line_number, t.background))
+                }
+                // A diff has its signs in the text.
+                if wash is .Some(w) && !diff && from == 0 {
+                    d.code.draw(mut c, if p.change is .Added { "+" } else { "-" }, win.x0 + d.code_x - d.code.advance * 3 / 2, base, w)
+                }
+                for i in from..to {
+                    let cell = l.cells[i]
+                    // A hidden character is never drawn, not even under its box.
+                    if cell.code == ' ' || cell.code == REST || (p.redacted && is_redacted(d.shot.redactions, l.number, i)) { continue }
+                    let ink = if fade > 0.0 { paint.mix(t.ink(cell.tone), t.background, fade) } else { t.ink(cell.tone) }
+                    d.code.draw_any(mut c, cell.code, win.x0 + d.code_x + (i - from).to_i64() * d.code.advance, base, ink, t.background, fade)
+                }
+            }
+        }
+    }
+
+    for b in d.marks {
+        if c.shows(b.y0, b.y1) { c.stroke_rounded(rect(b.x0, b.y0, b.x1, b.y1), mark_corner, z.f(MARK_BORDER), t.mark) }
+    }
+    for b in d.redactions {
+        if !c.shows(b.y0, b.y1) { continue }
+        let box = rect(b.x0, b.y0 + z.px(5), b.x1, b.y1 - z.px(5))
+        c.fill_rounded(box, mark_corner, paint.BLACK, 1.0)
+        c.stroke_rounded(box, mark_corner, z.f(1), t.border)
+    }
+}
+
+/// `ink` as text under the window, where it has to be read on the page.
+fn Drawing.page_ink(d: Drawing, ink: paint.Rgb) -> paint.Rgb {
+    match d.shot.page {
+        .Theme => paint.readable(ink, d.shot.theme.canvas),
+        // Whatever ends up behind it, this gray is as far from white as from black.
+        .Clear => paint.rgb(0x767676),
+        .Flat(color) => paint.readable(ink, color),
+        .Blend(a, b) => paint.readable(ink, paint.mix(a, b, 0.3)),
+        .Photo(p) => paint.readable(ink, p.mean),
+    }
+}
+
+/// Where the footnote and the caption start, from the left and from the top.
+fn Drawing.below_at(d: Drawing) -> (i64, i64) { (d.margin + d.z.px(GUTTER_LEFT), d.win.y1 + std.num.min(d.margin, d.z.px(MARGIN))) }
+
+/// The footnote and the caption.
+priv fn Drawing.below(d: Drawing, mut c: paint.Canvas) {
+    let t = d.shot.theme
+    let (x, y) = d.below_at()
+    if !d.note.is_empty() {
+        d.small.draw(mut c, d.note, x, y + d.small.ascent, d.page_ink(t.line_number))
+        y += d.note_h
+    }
+    for text in d.caption {
+        d.code.draw(mut c, text, x, d.code.baseline(y, d.line_h), d.page_ink(t.title))
+        y += d.line_h
+    }
+}
+
+fn gap_label(hidden: u64) -> str {
+    let s = if hidden == 1 { "" } else { "s" }
+    "··· $hidden line$s skipped"
+}
+
+priv fn hex(v: u32) -> str {
+    let out: str = ""
+    let shift: u32 = 24
+    while shift > 0 {
+        shift -= 4
+        let nibble = ((v >> shift) & 15).to_u64()
+        if nibble > 0 || out.len() > 0 || shift < 16 { out.push("0123456789ABCDEF"[nibble..nibble + 1]) }
+    }
+    move out
+}
+
+/// The part of `m` that a row showing cells `from..to` holds.
+priv fn span_box(m: Region, from: u64, to: u64, code_x: i64, advance: i64, pad: i64, y0: i64, y1: i64) -> Option<Box> {
+    let a = std.num.max(m.from, from)
+    let b = std.num.min(m.to, to)
+    if a >= b { return .None }
+    .Some(Box {
+        x0: code_x + (a - from).to_i64() * advance - pad,
+        x1: code_x + (b - from).to_i64() * advance + pad,
+        y0,
+        y1,
+    })
+}
+
+fn is_redacted(regions: [Region], line: u64, cell: u64) -> bool {
+    for r in regions {
+        if r.line == line && cell >= r.from && cell < r.to { return true }
+    }
+    false
+}
+
+/// The tab's text, cut to fit, and how wide the tab is.
+fn Drawing.tab(d: Drawing) -> (str, i64) {
+    let name = d.code.fit_text(d.shot.title, d.win.width() - d.tab_chrome)
+    let width = std.num.min(d.win.width(), d.tab_chrome + d.code.width(name))
+    (move name, width)
+}
+
+priv fn Drawing.tab_bar(d: Drawing, mut c: paint.Canvas, oy: i64) {
+    let t = d.shot.theme
+    let z = d.z
+    let ox = d.win.x0
+    let line = z.px(1)
+    let (name, tab_w) = d.tab()
+    c.fill(rect(ox, oy, d.win.x1, oy + d.tab_h), t.tab_bar, 1.0)
+    c.fill(rect(ox, oy, ox + tab_w, oy + d.tab_h), t.tab, 1.0)
+    c.fill(rect(ox, oy, ox + tab_w, oy + z.px(2)), t.accent, 1.0)
+    c.fill(rect(ox + tab_w, oy, ox + tab_w + line, oy + d.tab_h), t.border, 1.0)
+    c.fill(rect(ox + tab_w, oy + d.tab_h - line, d.win.x1, oy + d.tab_h), t.border, 1.0)
+    let icon = icon_for(d.shot.title)
+    let base = d.icons.baseline(oy, d.tab_h)
+    d.icons.draw_char(mut c, icon.glyph, ox + z.px(TAB_PAD), base, paint.rgb(icon.color))
+    d.code.draw(mut c, name, ox + z.px(TAB_PAD) + d.icons.advance + z.px(TAB_GAP), d.code.baseline(oy, d.tab_h), t.title)
+    d.icons.draw_char(mut c, CLOSE, ox + tab_w - z.px(TAB_PAD) - d.icons.advance, base, t.line_number)
+}
+
+/// The window's title, cut to fit, and where it starts. Room on each side for the lights keeps it centred.
+fn Drawing.window_title(d: Drawing) -> (str, i64) {
+    let name = d.small.fit_text(d.shot.title, d.win.width() - d.z.px(200))
+    let x = d.win.x0 + (d.win.width() - d.small.width(name)) / 2
+    (move name, x)
+}
+
+priv fn Drawing.window_bar(d: Drawing, mut c: paint.Canvas) {
+    let t = d.shot.theme
+    let z = d.z
+    let win = d.win
+    c.fill(rect(win.x0, win.y0, win.x1, win.y0 + d.bar), t.tab_bar, 1.0)
+    c.fill(rect(win.x0, win.y0 + d.bar - z.px(1), win.x1, win.y0 + d.bar), t.border, 1.0)
+    let cy = (win.y0 + d.bar / 2).to_f64()
+    let cx = (win.x0 + z.px(28)).to_f64()
+    for color in LIGHTS {
+        c.disc(cx, cy, 6.5 * z.k, paint.rgb(color))
+        cx += z.f(21)
+    }
+    let (name, x) = d.window_title()
+    d.small.draw(mut c, name, x, d.small.baseline(win.y0, d.bar), paint.readable(t.line_number, t.tab_bar))
+}
+
+const LIGHTS: [u32; 3] = [0xff5f57, 0xfebc2e, 0x28c840]
+
+priv fn Drawing.gap_row(d: Drawing, mut c: paint.Canvas, y: i64, hidden: u64) {
+    let t = d.shot.theme
+    let ox = d.win.x0
+    let line = d.z.px(1)
+    let h = d.z.px(GAP_ROW)
+    c.fill(rect(ox, y, d.win.x1, y + h), t.gap, 1.0)
+    c.fill(rect(ox, y, d.win.x1, y + line), t.gutter_rule, 1.0)
+    c.fill(rect(ox, y + h - line, d.win.x1, y + h), t.gutter_rule, 1.0)
+    let label = gap_label(hidden)
+    d.small.draw(mut c, label, ox + (d.win.width() - d.small.width(label)) / 2, d.small.baseline(y, h), paint.readable(t.line_number, t.gap))
+}

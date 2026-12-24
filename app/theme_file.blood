@@ -1,0 +1,228 @@
+namespace bloodshot
+
+/// Reads a VS Code color theme: the `.json` file an extension ships in its `themes` folder.
+fn read_theme(path: str) -> Theme needs { std.sys.Fs } fails { Failure } {
+    if !path.ends_with(".json") && !path.ends_with(".jsonc") {
+        fail usage("unknown theme `$path`", "Valid themes: ${std.text.join([t.name.clone() for t in themes()], ", ")}. The .json file of a VS Code theme works too")
+    }
+    // A theme may build on another file, which goes first so that this one has the last word.
+    let layers: Vec<Vec<u8>> = []
+    let next: Option<str> = .Some(path.clone())
+    while next is .Some(file) {
+        if layers.len() == MAX_LAYERS { break }
+        let text: str = std.sys.Fs.read_text(file) catch { _ => fail bad_input("cannot read the theme `$file`", "Pass the path of a VS Code theme, or a name from --list-themes") }
+        let layer = without_comments(text)
+        let base: Option<str> = std.json.Cursor.new(layer).opt_str("include") catch { _ => .None }
+        layers.push(move layer)
+        next = if base is .Some(b) { .Some(std.path.join(std.path.parent(file) catch { _ => "." }, b)) } else { .None }
+    }
+    layers.reverse()
+    theme_from_json(layers, path) catch {
+        std.json.Bad { .. } => fail bad_input("`$path` is not a VS Code theme", "Pass the .json file from the `themes` folder of its extension"),
+    }
+}
+
+/// Most files a theme is read from.
+priv const MAX_LAYERS: u64 = 5
+
+/// What a theme says about a scope. A rule can leave out the color or the style.
+priv struct Rule { scope: str, color: Option<paint.Rgb>, style: Option<str> }
+
+/// The scope each tone of the highlighter looks for, best first.
+priv const SCOPES: [(str, str); 15] = [
+    ("comment", "comment.line comment"),
+    ("string", "string.quoted string"),
+    ("number", "constant.numeric constant"),
+    ("keyword", "keyword.control keyword storage.type storage"),
+    ("type", "entity.name.type support.type support.class entity.name.class storage.type"),
+    ("function", "entity.name.function support.function"),
+    ("property", "variable.other.property variable.other.object.property support.type.property-name variable.other variable"),
+    ("variable", "variable.other.readwrite variable.other variable"),
+    ("constant", "constant.language variable.other.constant constant"),
+    ("operator", "keyword.operator"),
+    ("punctuation", "punctuation.separator punctuation"),
+    ("added", "markup.inserted.diff markup.inserted"),
+    ("deleted", "markup.deleted.diff markup.deleted"),
+    ("info", "meta.diff.header meta.diff markup.heading"),
+    ("text", "source"),
+]
+
+priv const STYLED_TONES: [(str, syntax.Tone); 11] = [
+    ("comment", .Comment), ("string", .StringLit), ("number", .Number), ("keyword", .Keyword), ("type", .Type), ("function", .Function),
+    ("property", .Property), ("variable", .Variable), ("constant", .Constant), ("operator", .Operator), ("punctuation", .Punctuation),
+]
+
+/// The theme that `layers` add up to: plain JSON files, the last of them read from `path`.
+fn theme_from_json(layers: [Vec<u8>], path: str) -> Theme fails { std.json.Bad } {
+    let root = std.json.Cursor.new(layers[layers.len() - 1])
+    let colors: Vec<std.json.Cursor> = []
+    for layer in layers {
+        if std.json.Cursor.new(layer).get_field("colors")? is .Some(c) { colors.push(c) }
+    }
+    let kind = root.opt_str("type")? ?? ""
+    let back = color_of(colors, "editor.background", paint.BLACK) ?? if kind == "light" { paint.WHITE } else { paint.rgb(0x1e1e1e) }
+    let light = paint.luminance(back) > 0.4
+    let rules: Vec<Rule> = []
+    for layer in layers {
+        if std.json.Cursor.new(layer).get_field("tokenColors")? is .Some(list) { read_rules(list, back, mut rules)? }
+    }
+    let plain = color_of(colors, "editor.foreground", back) ?? ink_for("source", rules) ?? if light { paint.rgb(0x24292f) } else { paint.rgb(0xd4d4d4) }
+    let inks: Map<str, paint.Rgb> = Map.new()
+    let styles: Map<str, str> = Map.new()
+    for s in SCOPES {
+        for scope in s.1.split(" ") {
+            if ink_for(scope, rules) is .Some(c) {
+                inks.insert(s.0.clone(), c)
+                break
+            }
+        }
+    }
+    for s in SCOPES {
+        for scope in s.1.split(" ") {
+            if style_for(scope, rules) is .Some(style) {
+                styles.insert(s.0.clone(), move style)
+                break
+            }
+        }
+    }
+    let names = path.replace("\\", "/").split("/")
+    let t = derived(root.opt_str("name")? ?? names[names.len() - 1].clone(), back, plain)
+    t.comment = inks.lookup("comment") ?? t.comment
+    t.string = inks.lookup("string") ?? plain
+    t.number = inks.lookup("number") ?? plain
+    t.keyword = inks.lookup("keyword") ?? plain
+    t.type_name = inks.lookup("type") ?? plain
+    t.function = inks.lookup("function") ?? plain
+    t.property = inks.lookup("property") ?? plain
+    t.variable = inks.lookup("variable") ?? plain
+    t.constant = inks.lookup("constant") ?? plain
+    t.operator = inks.lookup("operator") ?? plain
+    t.punctuation = inks.lookup("punctuation") ?? plain
+    t.added = inks.lookup("added") ?? t.added
+    t.deleted = inks.lookup("deleted") ?? t.deleted
+    t.info = inks.lookup("info") ?? t.keyword
+    for tone in STYLED_TONES {
+        let .Some(style) = styles.get_view(tone.0) else { continue }
+        if style.contains("bold") { t.bold |= tone_bit(tone.1) }
+        if style.contains("italic") { t.italic |= tone_bit(tone.1) }
+    }
+    t.line_number = color_of(colors, "editorLineNumber.foreground", back) ?? t.line_number
+    t.tab_bar = color_of(colors, "editorGroupHeader.tabsBackground", back) ?? t.tab_bar
+    t.tab = color_of(colors, "tab.activeBackground", back) ?? t.tab
+    t.title = color_of(colors, "tab.activeForeground", t.tab) ?? t.title
+    t.accent = color_of(colors, "tab.activeBorderTop", back) ?? color_of(colors, "focusBorder", back) ?? t.accent
+    move t
+}
+
+/// The value of `key` in a theme's `colors`, mixed over `under` when it has alpha.
+priv fn color_of(colors: [std.json.Cursor], key: str, under: paint.Rgb) -> Option<paint.Rgb> {
+    let found: Option<paint.Rgb> = .None
+    for c in colors {
+        // `null` leaves the color to the editor.
+        let text: Option<str> = c.opt_str(key) catch { _ => .None }
+        if text is .Some(t) { found = theme_color(t, under) }
+    }
+    found
+}
+
+/// `#rgb`, `#rrggbb` or `#rrggbbaa`. A color that cannot be seen is none.
+priv fn theme_color(text: str, under: paint.Rgb) -> Option<paint.Rgb> {
+    if text.len() != 9 { return parse_color(text) }
+    let d: [u8] = text
+    let solid = parse_color(text[..7]) ?? { return .None }
+    let alpha = (hex_digit(d[7]) ?? 0) * 16 + (hex_digit(d[8]) ?? 0)
+    if alpha == 0 { return .None }
+    .Some(paint.mix(under, solid, alpha.to_f64() / 255.0))
+}
+
+/// Flattens `tokenColors` into scope and color, in the order of the file.
+priv fn read_rules(list: std.json.Cursor, back: paint.Rgb, mut out: Vec<Rule>) fails { std.json.Bad } {
+    let each = list
+    while each.next_elem()? is .Some(rule) {
+        let .Some(settings) = rule.get_field("settings")? else { continue }
+        let ink = settings.opt_str("foreground")?
+        let color: Option<paint.Rgb> = if ink is .Some(text) { theme_color(text, back) } else { .None }
+        let style = settings.opt_str("fontStyle")?
+        if color is .None && style is .None { continue }
+        let .Some(scope) = rule.get_field("scope")? else {
+            // A rule for everything.
+            out.push(Rule { scope: "source", color, style: style.clone() })
+            continue
+        }
+        let names: Vec<str> = []
+        if scope.kind()? is .Array {
+            let scopes = scope
+            while scopes.next_elem()? is .Some(one) { names.push(one.as_str()?) }
+        } else {
+            for one in scope.as_str()?.split(",") { names.push(one.trim().clone()) }
+        }
+        // `a b` is an `a` around a `b`, which the highlighter cannot tell.
+        for name in names {
+            if !name.is_empty() && !name.contains(" ") { out.push(Rule { scope: name.clone(), color, style: style.clone() }) }
+        }
+    }
+}
+
+/// The color of the longest rule that covers `scope`; of two alike, the last.
+priv fn ink_for(scope: str, rules: [Rule]) -> Option<paint.Rgb> {
+    let best: Option<paint.Rgb> = .None
+    let length: u64 = 0
+    for r in rules {
+        if r.color is .Some(c) && r.covers(scope) && r.scope.len() >= length {
+            best = .Some(c)
+            length = r.scope.len()
+        }
+    }
+    best
+}
+
+/// The same for the style, which has rules of its own.
+priv fn style_for(scope: str, rules: [Rule]) -> Option<str> {
+    let best: Option<str> = .None
+    let length: u64 = 0
+    for r in rules {
+        // The rule for everything is about the text, not about each tone.
+        if r.style is .Some(s) && r.scope != "source" && r.covers(scope) && r.scope.len() >= length {
+            best = .Some(s.clone())
+            length = r.scope.len()
+        }
+    }
+    move best
+}
+
+priv fn Rule.covers(r: Rule, scope: str) -> bool { scope == r.scope || scope.starts_with("${r.scope}.") }
+
+/// `text` as plain JSON: without comments and without commas before a closing bracket.
+fn without_comments(text: str) -> Vec<u8> {
+    let d: [u8] = text
+    let out: Vec<u8> = Vec.with_capacity(d.len())
+    let i: u64 = if d.len() >= 3 && d[0] == 0xEF { 3 } else { 0 }
+    let comma: Option<u64> = .None
+    while i < d.len() {
+        let c = d[i]
+        if c == '"' {
+            let from = i
+            i += 1
+            while i < d.len() && d[i] != '"' { i += if d[i] == '\\' { 2 } else { 1 } }
+            i = std.num.min(i + 1, d.len())
+            out.push_bytes(d[from..i])
+            comma = .None
+            continue
+        }
+        if c == '/' && i + 1 < d.len() && d[i + 1] == '/' {
+            while i < d.len() && d[i] != '\n' { i += 1 }
+            continue
+        }
+        if c == '/' && i + 1 < d.len() && d[i + 1] == '*' {
+            i += 2
+            while i + 1 < d.len() && !(d[i] == '*' && d[i + 1] == '/') { i += 1 }
+            i += 2
+            continue
+        }
+        if (c == '}' || c == ']') && comma is .Some(at) { out[at] = ' ' }
+        if c == ',' { comma = .Some(out.len()) } else if c != ' ' && c != '\n' && c != '\t' && c != '\r' { comma = .None }
+        out.push(c)
+        i += 1
+    }
+    move out
+}

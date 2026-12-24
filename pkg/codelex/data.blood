@@ -1,0 +1,174 @@
+namespace codelex
+
+/// The tone of an unquoted configuration value.
+priv fn scalar_tone(value: str) -> syntax.Tone {
+    let v = value.ascii_lower_str()
+    if v == "true" || v == "false" || v == "null" || v == "yes" || v == "no" || v == "on" || v == "off" || v == "~" { return .Constant }
+    if (try { let _ = std.num.parse_f64(v)?; true } catch { _ => false }) { return .Number }
+    .StringLit
+}
+
+/// Emits `line[from..to]` as one value, without the spaces around it.
+priv fn emit_scalar(line: str, from: u64, to: u64, mut out: Vec<syntax.Span>) {
+    let d: [u8] = line
+    let a = from
+    let b = to
+    while a < b && is_space(d[a]) { a += 1 }
+    while b > a && is_space(d[b - 1]) { b -= 1 }
+    if b > a { emit(mut out, a, b, scalar_tone(line[a..b])) }
+}
+
+priv fn toml_line(rules: Rules, state: State, line: str, mut out: Vec<syntax.Span>) -> State {
+    let d: [u8] = line
+    let toml = Rules { line_comments: ["#"], block_open: "", triple: true, ..table("", "", "true false inf nan") }
+    if state != .Normal { return table_line(toml, state, line, 0, mut out) }
+    let first = skip_space(d, 0)
+    if first < d.len() && d[first] == '[' && find_at(d, 0, "=") == d.len() && find_at(d, 0, ",") == d.len() {
+        let end = find_at(d, first, "]")
+        if end < d.len() {
+            let stop = if starts_at(d, end, "]]") { end + 2 } else { end + 1 }
+            emit(mut out, first, stop, .Type)
+            return table_line(toml, .Normal, line, stop, mut out)
+        }
+    }
+    let eq = find_at(d, first, "=")
+    let from: u64 = 0
+    if first < d.len() && (is_word(d[first]) || d[first] == '"') && eq < d.len() {
+        emit(mut out, first, eq, .Property)
+        from = eq
+    }
+    table_line(toml, .Normal, line, from, mut out)
+}
+
+priv fn ini_line(line: str, mut out: Vec<syntax.Span>) {
+    let d: [u8] = line
+    let first = skip_space(d, 0)
+    if first == d.len() { return }
+    if d[first] == '#' || d[first] == ';' || d[first] == '!' { return emit(mut out, first, d.len(), .Comment) }
+    if d[first] == '[' { return emit(mut out, first, d.len(), .Type) }
+    let eq = find_at(d, first, "=")
+    let sep = if eq < d.len() { eq } else { find_at(d, first, ":") }
+    if sep == d.len() { return emit(mut out, first, d.len(), .StringLit) }
+    let key = if starts_at(d, first, "export ") { first + 7 } else { first }
+    emit(mut out, first, key, .Keyword)
+    emit(mut out, key, sep, .Property)
+    emit(mut out, sep, sep + 1, .Operator)
+    emit_scalar(line, sep + 1, d.len(), mut out)
+}
+
+priv fn yaml_line(state: State, line: str, mut out: Vec<syntax.Span>) -> State {
+    let d: [u8] = line
+    let n = d.len()
+    let at = skip_space(d, 0)
+    if state is .Scalar(indent) {
+        if at == n { return state }
+        if at > indent {
+            emit(mut out, at, n, .StringLit)
+            return state
+        }
+    }
+    if starts_at(d, 0, "---") || starts_at(d, 0, "...") {
+        emit(mut out, 0, 3, .Operator)
+        return .Normal
+    }
+    let indent = at
+    while at < n && d[at] == '-' && (at + 1 == n || d[at + 1] == ' ') {
+        emit(mut out, at, at + 1, .Operator)
+        at = skip_space(d, at + 1)
+    }
+    if at == n { return .Normal }
+    let end = yaml_comment(d, at)
+    let next = yaml_entry(line, at, end, indent, mut out)
+    emit(mut out, end, n, .Comment)
+    next
+}
+
+/// `key: value` or a bare value, in `line[from..end]`.
+priv fn yaml_entry(line: str, from: u64, end: u64, indent: u64, mut out: Vec<syntax.Span>) -> State {
+    let d: [u8] = line
+    let at = from
+    if at >= end { return .Normal }
+    let colon = yaml_colon(d, at, end)
+    if colon < end {
+        emit(mut out, at, colon, .Property)
+        emit(mut out, colon, colon + 1, .Punctuation)
+        at = skip_space(d, colon + 1)
+        if at >= end { return .Normal }
+    }
+    if d[at] == '|' || d[at] == '>' {
+        emit(mut out, at, end, .Operator)
+        return .Scalar { indent }
+    }
+    yaml_value(line, at, end, mut out)
+    .Normal
+}
+
+/// Where a trailing comment starts, or the end of the line. Quotes hide `#`.
+priv fn yaml_comment(d: [u8], from: u64) -> u64 {
+    let quote: u8 = 0
+    for i in from..d.len() {
+        let c = d[i]
+        if quote != 0 {
+            if c == quote { quote = 0 }
+        } else if (c == '"' || c == '\'') && (i == from || !is_word(d[i - 1])) {
+            quote = c
+        } else if c == '#' && (i == from || is_space(d[i - 1])) {
+            return i
+        }
+    }
+    d.len()
+}
+
+/// The colon that ends a key: outside quotes and flow brackets, before a space or the end.
+priv fn yaml_colon(d: [u8], from: u64, end: u64) -> u64 {
+    if d[from] == '{' || d[from] == '[' { return end }
+    let quote: u8 = 0
+    for i in from..end {
+        let c = d[i]
+        if quote != 0 {
+            if c == quote { quote = 0 }
+        } else if (c == '"' || c == '\'') && i == from {
+            quote = c
+        } else if c == ':' && (i + 1 >= end || is_space(d[i + 1])) {
+            return i
+        }
+    }
+    end
+}
+
+priv fn yaml_value(line: str, from: u64, end: u64, mut out: Vec<syntax.Span>) {
+    let d: [u8] = line
+    let at = from
+    let flow = d[from] == '{' || d[from] == '['
+    while at < end {
+        let c = d[at]
+        if is_space(c) {
+            at += 1
+            continue
+        }
+        if flow && holds("{}[],:", c) {
+            emit(mut out, at, at + 1, .Punctuation)
+            at += 1
+            continue
+        }
+        if c == '"' || c == '\'' {
+            let (stop, _) = text_end(d, at + 1, c, 1, c == '"')
+            let limit = std.num.min(stop, end)
+            let key = flow && starts_at(d, skip_space(d, limit), ":")
+            emit(mut out, at, limit, if key { .Property } else { .StringLit })
+            at = limit
+            continue
+        }
+        if (c == '&' || c == '*' || c == '!') && at + 1 < end && !is_space(d[at + 1]) {
+            let stop = at + 1
+            while stop < end && !is_space(d[stop]) && !(flow && holds("{}[],", d[stop])) { stop += 1 }
+            emit(mut out, at, stop, .Type)
+            at = stop
+            continue
+        }
+        let stop = at
+        while stop < end && !(flow && (holds("{}[],", d[stop]) || starts_at(d, stop, ": "))) { stop += 1 }
+        if flow && starts_at(d, stop, ": ") { emit(mut out, at, stop, .Property) } else { emit_scalar(line, at, stop, mut out) }
+        at = std.num.max(stop, at + 1)
+    }
+}

@@ -1,0 +1,78 @@
+/// Huffman codes and the bit order that DEFLATE and lossless WebP share.
+namespace huffman
+
+/// Longest code both formats allow.
+pub const MAX_BITS: u64 = 15
+
+/// A canonical Huffman code. `bits[s]` is already reversed, ready for [[BitWriter]].
+pub struct Code { pub lengths: Vec<u8>, pub bits: Vec<u32> }
+
+/// The code lengths that minimise the size of `freq`, none above `limit`. Unused symbols get 0.
+pub fn lengths_of(freq: [u32], limit: u64) -> Vec<u8> {
+    let lengths: Vec<u8> = Vec.filled(freq.len(), 0)
+    let weights: Vec<u64> = []
+    let symbols: Vec<u64> = []
+    for s in 0..freq.len() {
+        if freq[s] > 0 { symbols.push(s) }
+    }
+    if symbols.len() == 0 { return lengths }
+    if symbols.len() == 1 {
+        lengths[symbols[0]] = 1
+        return lengths
+    }
+    symbols.sort_by { a, b => if freq[a] != freq[b] { freq[a].cmp(freq[b]) } else { a.cmp(b) } }
+    for s in symbols { weights.push(freq[s].to_u64()) }
+    let n = symbols.len()
+    while true {
+        // Leaves are sorted and parents are made in growing order, so the two lightest nodes are
+        // always at the front of one queue or the other.
+        let weight = weights.clone()
+        let parent: Vec<u64> = Vec.filled(n * 2 - 1, 0)
+        let leaf: u64 = 0
+        let node = n
+        for made in n..n * 2 - 1 {
+            let sum: u64 = 0
+            for _ in 0..2u64 {
+                let from_leaves = leaf < n && (node >= made || weight[leaf] <= weight[node])
+                let pick = if from_leaves { leaf } else { node }
+                if from_leaves { leaf += 1 } else { node += 1 }
+                sum += weight[pick]
+                parent[pick] = made
+            }
+            weight.push(sum)
+        }
+        let depth: Vec<u64> = Vec.filled(n * 2 - 1, 0)
+        let deepest: u64 = 0
+        for k in 1..n * 2 - 1 {
+            let i = n * 2 - 2 - k
+            depth[i] = depth[parent[i]] + 1
+            deepest = std.num.max(deepest, depth[i])
+        }
+        if deepest <= limit {
+            for i in 0..n { lengths[symbols[i]] = depth[i].to_u8() }
+            break
+        }
+        // Too deep: flatten the weights and try again. Equal weights always fit.
+        for i in 0..n { weights[i] = weights[i] / 2 + 1 }
+    }
+    move lengths
+}
+
+/// The canonical code with these lengths, none above [[MAX_BITS]].
+pub fn code_of(move lengths: Vec<u8>) -> Code {
+    let count: Vec<u32> = Vec.filled(MAX_BITS + 1, 0)
+    for l in lengths { count[l.to_u64()] += 1 }
+    count[0] = 0
+    let next: Vec<u32> = Vec.filled(MAX_BITS + 2, 0)
+    for b in 1..=MAX_BITS { next[b + 1] = (next[b] + count[b]) << 1 }
+    let bits: Vec<u32> = []
+    for l in lengths {
+        if l == 0 {
+            bits.push(0)
+            continue
+        }
+        bits.push(std.u32.reverse_bits(next[l.to_u64()]) >> (32 - l.to_u32()))
+        next[l.to_u64()] += 1
+    }
+    Code { lengths: move lengths, bits: move bits }
+}

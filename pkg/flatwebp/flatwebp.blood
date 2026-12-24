@@ -1,0 +1,454 @@
+/// Encodes a picture as lossless WebP. It arrives in bands, and only the last few hundred rows are kept.
+///
+/// It is made for flat art, like `flatpng`, and takes the same pixels: `0xAABBGGRR`, or `0xBBGGRR` for
+/// opaque pictures. It finds repeated pixels and keeps the last colors at hand, and leaves out the
+/// format's predictors, which are for photographs.
+namespace flatwebp
+
+/// The most pixels a side can have.
+pub const MAX_SIDE: u64 = 16383
+
+priv const HASH_BITS: u32 = 14
+priv const CACHE_BITS: u32 = 10
+/// A match this many pixels long is taken without looking for a better one.
+priv const GOOD: u64 = 24
+/// Pixels inside a match up to this long are remembered too.
+priv const REMEMBER: u64 = 30
+/// What a pixel out of the cache costs, in bits, more or less: matches are weighed against it.
+priv const PIXEL_BITS: i64 = 9
+priv const NEAR_BITS: i64 = 4
+priv const FAR_BITS: i64 = 8
+priv const LONGEST: u64 = 4096
+/// Pixels kept for matches to point back to. The format reaches a million.
+priv const KEPT: u64 = 400_000
+priv const NOWHERE: u32 = 0xffff_ffff
+
+// Symbols of the first code: a green value, a length or a place in the cache of colors.
+priv const LENGTHS: u64 = 256
+priv const CACHED: u64 = 280
+priv const GREENS: u64 = 1304
+priv const DISTANCES: u64 = 40
+
+// A token is one of these.
+//   0 | 0xAARRGGBB                 a pixel, spelled out
+//   CACHE | index                  a color of the cache
+//   MATCH | length << 32 | code    `length` pixels again, from the distance that `code` stands for
+priv const CACHE: u64 = 1 << 62
+priv const MATCH: u64 = 1 << 63
+
+priv const CODE_ORDER: [u64; 19] = [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+
+pub struct Encoder {
+    /// The last rows, and how many there were before them.
+    priv kept: Vec<u32>
+    priv gone: u64
+    priv coder: Coder
+}
+
+priv struct Coder {
+    width: u64
+    height: u64
+    /// What goes over every pixel: full opacity, or nothing when they have their own.
+    solid: u32
+    /// Rows encoded so far.
+    done: u64
+    tokens: Vec<u64>
+    /// The match being made longer, and the distance it goes back.
+    length: u64
+    back: u64
+    /// How far back the match over each column of the row above went, or 0: letters are many rows tall.
+    backs: Vec<u32>
+    /// The last color of each hash, and the last one that came.
+    cache: Vec<u32>
+    last: u32
+    // Where each hash of 1, 2 and 4 pixels was last seen, as row << 16 | column.
+    one: Vec<u32>
+    two: Vec<u32>
+    four: Vec<u32>
+}
+
+/// Encodes a picture that is already whole in memory, row by row from the top, and returns the file.
+pub fn encode(width: u64, height: u64, pixels: [u32]) -> Vec<u8> requires width > 0 && width <= MAX_SIDE && height > 0 && height <= MAX_SIDE && pixels.len() == width * height {
+    let e = Encoder.new(width, height)
+    e.add(pixels, 0)
+    e.finish()
+}
+
+/// Starts a picture of `width` by `height` opaque pixels.
+pub fn Encoder.new(width: u64, height: u64) -> Encoder requires width > 0 && width <= MAX_SIDE && height > 0 && height <= MAX_SIDE { start(width, height, 0xff00_0000) }
+
+/// Starts a picture whose pixels have alpha, not multiplied into the color.
+pub fn Encoder.with_alpha(width: u64, height: u64) -> Encoder requires width > 0 && width <= MAX_SIDE && height > 0 && height <= MAX_SIDE { start(width, height, 0) }
+
+priv fn start(width: u64, height: u64, solid: u32) -> Encoder {
+    let slots = 1u64 << HASH_BITS.to_u64()
+    let coder = Coder {
+        width, height, solid, done: 0, tokens: [], length: 0, back: 0, backs: Vec.filled(width, 0),
+        cache: Vec.filled(1u64 << CACHE_BITS.to_u64(), 0), last: 0,
+        one: Vec.filled(slots, NOWHERE), two: Vec.filled(slots, NOWHERE), four: Vec.filled(slots, NOWHERE),
+    }
+    Encoder { kept: [], gone: 0, coder: move coder }
+}
+
+/// How many pixels `a` and `b` share from their starts, up to `max`.
+@inline
+@overflow(wrap)
+priv fn shared(px: [u32], a: u64, b: u64, max: u64) -> u64 {
+    let n: u64 = 0
+    while n + 8 <= max {
+        let same = std.simd.u32x8.load_slice(px, a + n) == std.simd.u32x8.load_slice(px, b + n)
+        let mask = same.bitmask()
+        if mask != 255 { return n + std.u32.trailing_zeros(mask ^ 255).to_u64() }
+        n += 8
+    }
+    while n < max && px[a + n] == px[b + n] { n += 1 }
+    n
+}
+
+@inline
+@overflow(wrap)
+priv fn slot(k: u32) -> u64 { ((k ^ (k >> 15)) * 2654435761u32 >> (32 - HASH_BITS)).to_u64() }
+
+@inline
+@overflow(wrap)
+priv fn key2(px: [u32], i: u64) -> u32 { (px[i] * 2654435761u32) ^ (px[i + 1] * 2246822519u32) }
+
+@inline
+@overflow(wrap)
+priv fn key4(px: [u32], i: u64) -> u32 { key2(px, i) ^ (px[i + 2] * 3266489917u32) ^ (px[i + 3] * 668265263u32) }
+
+/// The symbol for a length or a distance, counted from 0, and how many extra bits follow it.
+@inline
+@overflow(wrap)
+priv fn prefix(v: u32) -> (u32, u32) {
+    if v < 4 { return (v, 0) }
+    let top = 31 - std.u32.leading_zeros(v)
+    (top * 2 + ((v >> (top - 1)) & 1), top - 1)
+}
+
+/// The pixel as the format wants it: `0xAARRGGBB`.
+@inline
+@overflow(wrap)
+priv fn Coder.argb(e: Coder, p: u32) -> u32 { (p & 0xff00_ff00) | ((p & 255) << 16) | ((p >> 16) & 255) | e.solid }
+
+@inline
+@overflow(wrap)
+priv fn place(color: u32) -> u64 { ((color * 0x1e35a7bdu32) >> (32 - CACHE_BITS)).to_u64() }
+
+/// Encodes the next rows. `px` starts with a copy of the last row of the previous call, which matches
+/// may point back to, and goes on with the new rows. On the first call that leading row is ignored,
+/// but it must be there. The rows must not add up to more than the picture's height.
+pub fn Encoder.rows(mut e: Encoder, px: [u32]) requires px.len() % e.coder.width == 0 && px.len() >= e.coder.width && px.len() / e.coder.width - 1 <= e.coder.height - e.coder.done { e.add(px, 1) }
+
+/// Encodes the rows of `px` from row `from` on.
+priv fn Encoder.add(mut e: Encoder, px: [u32], from: u64) {
+    let w = e.coder.width
+    // A picture handed over whole goes in by parts too.
+    let part = std.num.max(KEPT / w / 4, 1)
+    let r = from
+    while r < px.len() / w {
+        let to = std.num.min(r + part, px.len() / w)
+        let have = e.kept.len() / w
+        let room = std.num.max(KEPT / w, 1)
+        if have >= room * 2 {
+            let drop = have - room
+            e.kept.copy_within(0, drop * w, room * w)
+            e.kept.truncate(room * w)
+            e.gone += drop
+        }
+        let first = e.kept.len() / w
+        for v in px[r * w..to * w] { e.kept.push(v) }
+        for k in first..e.kept.len() / w { e.coder.add_row(e.kept, k, e.gone) }
+        r = to
+    }
+}
+
+/// Encodes row `r` of `px`, which starts at row `gone` of the picture.
+priv fn Coder.add_row(mut e: Coder, px: [u32], r: u64, gone: u64) {
+    let w = e.width
+    let same = if e.done == 0 { 0 } else { shared(px, r * w, r * w - w, w) }
+    if same == w {
+        // The colors of the row above are in the cache already, and in the same order.
+        e.repeat(w, w)
+        for x in 0..w { e.backs[x] = w.to_u32() }
+    } else {
+        e.row(px, r, same, gone)
+    }
+    e.done += 1
+}
+
+/// Repeats `length` pixels from `back` pixels before, as part of the match that is open when it can.
+@inline
+priv fn Coder.repeat(mut e: Coder, length: u64, back: u64) {
+    if e.length > 0 && e.back != back { e.close() }
+    e.back = back
+    e.length += length
+}
+
+/// Writes down the open match.
+priv fn Coder.close(mut e: Coder) {
+    // The closest places have short names.
+    let w = e.width
+    let code = if e.back == w { 1 } else if e.back == 1 { 2 } else if e.back == w + 1 { 3 } else if e.back + 1 == w { 4 } else { e.back + 120 }
+    while e.length > 0 {
+        let n = std.num.min(e.length, LONGEST)
+        e.tokens.push(MATCH | (n << 32) | code)
+        e.length -= n
+    }
+}
+
+/// Keeps the colors of `px[from..to]` in the cache.
+@overflow(wrap)
+priv fn Coder.remember(mut e: Coder, px: [u32], from: u64, to: u64) {
+    let last = e.last
+    for i in from..to {
+        // Another of the same changes nothing.
+        if px[i] == last { continue }
+        last = px[i]
+        let c = e.argb(last)
+        e.cache[place(c)] = c
+    }
+    e.last = last
+}
+
+/// Encodes row `r` of `px`, whose first `same` pixels equal those above.
+@overflow(wrap)
+priv fn Coder.row(mut e: Coder, px: [u32], r: u64, same: u64, gone: u64) {
+    let w = e.width
+    let at = r * w
+    let y = e.done
+    let x: u64 = 0
+    while x < w {
+        let i = at + x
+        let best: u64 = 0
+        let best_back: u64 = 0
+        let best_gain: i64 = 0
+        if y > 0 {
+            let n = if x == 0 { same } else { shared(px, i, i - w, w - x) }
+            if n > 0 {
+                best = n
+                best_back = w
+                best_gain = n.to_i64() * PIXEL_BITS - if e.length > 0 && e.back == w { 0 } else { NEAR_BITS }
+            }
+        }
+        if best < GOOD {
+            if x > 0 && px[i] == px[i - 1] {
+                let n = shared(px, i, i - 1, w - x)
+                let gain = n.to_i64() * PIXEL_BITS - NEAR_BITS
+                if gain > best_gain {
+                    best = n
+                    best_back = 1
+                    best_gain = gain
+                }
+            }
+            let here = ((y << 16) | x).to_u32()
+            let s1 = slot(px[i] * 2654435761u32)
+            // As far back as the row above went, when the same letter goes on.
+            let over = e.backs[x].to_u64()
+            if over > 1 && over != w && over <= i && px[i - over] == px[i] {
+                let n = shared(px, i, i - over, w - x)
+                let gain = n.to_i64() * PIXEL_BITS - if e.length > 0 && e.back == over { 0 } else { FAR_BITS + prefix((over + 119).to_u32()).1.to_i64() }
+                if gain > best_gain {
+                    best = n
+                    best_back = over
+                    best_gain = gain
+                }
+            }
+            let seen: [u32; 3] = [NOWHERE, NOWHERE, NOWHERE]
+            if x + 3 < w {
+                let s2 = slot(key2(px, i))
+                let s4 = slot(key4(px, i))
+                seen[0] = e.four[s4]
+                seen[1] = e.two[s2]
+                e.four[s4] = here
+                e.two[s2] = here
+            }
+            if best < 2 { seen[2] = e.one[s1] }
+            e.one[s1] = here
+            for k in 0..3u64 {
+                let c = seen[k]
+                if c == NOWHERE { continue }
+                let cy = (c >> 16).to_u64()
+                let cx = (c & 0xffff).to_u64()
+                if cy < gone { continue }
+                let j = (cy - gone) * w + cx
+                if px[j] != px[i] { continue }
+                let n = shared(px, i, j, w - std.num.max(x, cx))
+                let (_, extra) = prefix((i - j + 119).to_u32())
+                let gain = n.to_i64() * PIXEL_BITS - FAR_BITS - extra.to_i64()
+                if gain > best_gain {
+                    best = n
+                    best_back = i - j
+                    best_gain = gain
+                }
+            }
+        }
+        if best == 0 {
+            if e.length > 0 { e.close() }
+            let c = e.argb(px[i])
+            let k = place(c)
+            e.tokens.push(if e.cache[k] == c { CACHE | k } else { c.to_u64() })
+            e.cache[k] = c
+            e.last = px[i]
+            e.backs[x] = 0
+            x += 1
+            continue
+        }
+        e.repeat(best, best_back)
+        for m in x..x + best { e.backs[m] = best_back.to_u32() }
+        e.remember(px, i, i + best)
+        if best <= REMEMBER {
+            let end = std.num.min(x + best, if w > 3 { w - 3 } else { 0 })
+            for m in x + 1..std.num.max(end, x + 1) {
+                let here = ((y << 16) | m).to_u32()
+                e.four[slot(key4(px, at + m))] = here
+                e.two[slot(key2(px, at + m))] = here
+                e.one[slot(px[at + m] * 2654435761u32)] = here
+            }
+        }
+        x += best
+    }
+}
+
+/// Ends the picture and returns the file. Every row must have been given.
+pub fn Encoder.finish(move e: Encoder) -> Vec<u8> requires e.coder.done == e.coder.height { e.coder.finish() }
+
+priv fn Coder.finish(mut e: Coder) -> Vec<u8> {
+    e.close()
+    let greens: Vec<u32> = Vec.filled(GREENS, 0)
+    let reds: Vec<u32> = Vec.filled(256, 0)
+    let blues: Vec<u32> = Vec.filled(256, 0)
+    let alphas: Vec<u32> = Vec.filled(256, 0)
+    let distances: Vec<u32> = Vec.filled(DISTANCES, 0)
+    for t in e.tokens {
+        if t & MATCH != 0 {
+            greens[LENGTHS + prefix((((t >> 32) & 0x1fff) - 1).to_u32()).0.to_u64()] += 1
+            distances[prefix(((t & 0xffff_ffff) - 1).to_u32()).0.to_u64()] += 1
+        } else if t & CACHE != 0 {
+            greens[CACHED + (t & 0xffff)] += 1
+        } else {
+            greens[(t >> 8) & 255] += 1
+            reds[(t >> 16) & 255] += 1
+            blues[t & 255] += 1
+            alphas[(t >> 24) & 255] += 1
+        }
+    }
+
+    let out: Vec<u8> = Vec.with_capacity(e.tokens.len() * 2 + 64)
+    out.push_str("RIFF")
+    out.push_u32_le(0)
+    out.push_str("WEBPVP8L")
+    out.push_u32_le(0)
+    out.push(0x2f)
+    let w = huffman.BitWriter.after(move out)
+    w.put(e.width - 1, 14)
+    w.put(e.height - 1, 14)
+    w.put(if e.solid == 0 { 1 } else { 0 }, 1)
+    // Version 0 and no transforms; then the cache, and one set of codes for the whole picture.
+    w.put(0, 4)
+    w.put(1, 1)
+    w.put(CACHE_BITS.to_u64(), 4)
+    w.put(0, 1)
+    let green = put_code(mut w, greens)
+    let red = put_code(mut w, reds)
+    let blue = put_code(mut w, blues)
+    let alpha = put_code(mut w, alphas)
+    let distance = put_code(mut w, distances)
+    for t in e.tokens {
+        if t & MATCH != 0 {
+            let n = (((t >> 32) & 0x1fff) - 1).to_u32()
+            let (ls, le) = prefix(n)
+            put_symbol(mut w, green, LENGTHS + ls.to_u64())
+            w.put((n & ((1u32 << le) - 1)).to_u64(), le.to_u64())
+            let d = ((t & 0xffff_ffff) - 1).to_u32()
+            let (ds, de) = prefix(d)
+            put_symbol(mut w, distance, ds.to_u64())
+            w.put((d & ((1u32 << de) - 1)).to_u64(), de.to_u64())
+        } else if t & CACHE != 0 {
+            put_symbol(mut w, green, CACHED + (t & 0xffff))
+        } else {
+            put_symbol(mut w, green, (t >> 8) & 255)
+            put_symbol(mut w, red, (t >> 16) & 255)
+            put_symbol(mut w, blue, t & 255)
+            put_symbol(mut w, alpha, (t >> 24) & 255)
+        }
+    }
+    w.align()
+    let file = move w.out
+    file.put_u32_le(16, (file.len() - 20).to_u32())
+    // Chunks have an even length.
+    if file.len() % 2 == 1 { file.push(0) }
+    file.put_u32_le(4, (file.len() - 8).to_u32())
+    move file
+}
+
+/// Codes ready to write, each as bits << 8 | length. The only symbol of a code takes no bits.
+priv fn packed_code(freq: [u32], limit: u64) -> (Vec<u64>, huffman.Code) {
+    let code = huffman.code_of(huffman.lengths_of(freq, limit))
+    let used: u64 = 0
+    for l in code.lengths { if l > 0 { used += 1 } }
+    let out: Vec<u64> = []
+    for i in 0..code.lengths.len() { out.push(if used < 2 { 0 } else { (code.bits[i].to_u64() << 8) | code.lengths[i].to_u64() }) }
+    (move out, move code)
+}
+
+@inline
+priv fn put_symbol(mut w: huffman.BitWriter, code: [u64], symbol: u64) { w.put(code[symbol] >> 8, code[symbol] & 255) }
+
+/// Writes the code for symbols that come up `freq` times, and returns it ready to use.
+priv fn put_code(mut w: huffman.BitWriter, freq: [u32]) -> Vec<u64> {
+    let (packed, code) = packed_code(freq, huffman.MAX_BITS)
+    let used: Vec<u64> = [i for i in 0..freq.len() if freq[i] > 0]
+    if used.len() < 2 && (used.len() == 0 || used[0] < 256) {
+        // A simple code: one symbol, in 8 bits.
+        w.put(1, 1)
+        w.put(0, 1)
+        w.put(1, 1)
+        w.put(if used.len() == 0 { 0 } else { used[0] }, 8)
+        return move packed
+    }
+    // (symbol, extra value, extra bits)
+    let runs: Vec<(u64, u64, u64)> = []
+    let i: u64 = 0
+    while i < code.lengths.len() {
+        let v = code.lengths[i]
+        let n: u64 = 1
+        while i + n < code.lengths.len() && code.lengths[i + n] == v { n += 1 }
+        i += n
+        if v == 0 {
+            while n >= 11 {
+                let k = std.num.min(n, 138)
+                runs.push((18, k - 11, 7))
+                n -= k
+            }
+            if n >= 3 {
+                runs.push((17, n - 3, 3))
+                n = 0
+            }
+        } else {
+            runs.push((v.to_u64(), 0, 0))
+            n -= 1
+            while n >= 3 {
+                let k = std.num.min(n, 6)
+                runs.push((16, k - 3, 2))
+                n -= k
+            }
+        }
+        for _ in 0..n { runs.push((v.to_u64(), 0, 0)) }
+    }
+    let counts: Vec<u32> = Vec.filled(19, 0)
+    for r in runs { counts[r.0] += 1 }
+    let (short, lengths) = packed_code(counts, 7)
+    let kept: u64 = 19
+    while kept > 4 && lengths.lengths[CODE_ORDER[kept - 1]] == 0 { kept -= 1 }
+    w.put(0, 1)
+    w.put(kept - 4, 4)
+    for k in 0..kept { w.put(lengths.lengths[CODE_ORDER[k]].to_u64(), 3) }
+    // Every symbol of the alphabet has its length written.
+    w.put(0, 1)
+    for r in runs {
+        put_symbol(mut w, short, r.0)
+        if r.2 > 0 { w.put(r.1, r.2) }
+    }
+    move packed
+}

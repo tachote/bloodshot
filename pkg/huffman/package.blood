@@ -1,0 +1,6 @@
+/// Huffman codes and bit writing for DEFLATE and lossless WebP encoders.
+Package {
+    name: "huffman"
+    version: "0.1.0"
+    caps: []
+}

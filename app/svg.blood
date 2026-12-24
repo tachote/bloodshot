@@ -1,0 +1,221 @@
+namespace bloodshot
+
+/// An SVG file being written. Letters are outlines, each defined once, so it needs no font to be seen.
+priv struct Svg { body: str, defs: str, known: Set<str> }
+
+/// The picture as an SVG file, drawn with the fonts it was laid out with.
+pub fn Drawing.svg(d: Drawing, fonts: Fonts) -> str fails { Failure } {
+    let t = d.shot.theme
+    let z = d.z
+    let win = d.win
+    let s = Svg { body: "", defs: "", known: Set.new() }
+    let icon_fonts = Fonts.only(icon_font()?)
+    let all = paint.Rect { x0: 0, y0: 0, x1: d.width.to_i64(), y1: d.height.to_i64() }
+    match d.shot.page {
+        .Theme => s.fill(all, t.canvas, 1.0),
+        .Clear | .Photo(_) => (),
+        .Flat(color) => s.fill(all, color, 1.0),
+        .Blend(a, b) => {
+            s.defs.push("<linearGradient id=\"page\"><stop stop-color=\"${css(a)}\"/><stop offset=\"1\" stop-color=\"${css(b)}\"/></linearGradient>\n")
+            s.body.push("<rect width=\"100%\" height=\"100%\" fill=\"url(#page)\"/>\n")
+        }
+    }
+    if d.shot.page is .Photo(p) {
+        s.fill(all, t.canvas, 1.0)
+        s.body.push("<image width=\"${d.width}\" height=\"${d.height}\" preserveAspectRatio=\"xMidYMid slice\" href=\"data:image/${p.kind};base64,${std.enc.base64_str(p.file, .Standard)}\"/>\n")
+    }
+    let round = " rx=\"${z.px(CORNER)}\""
+    s.defs.push("<clipPath id=\"window\"><rect${place(win)}$round/></clipPath>\n")
+    if d.shot.shadow {
+        s.defs.push("<filter id=\"shadow\" x=\"-20%\" y=\"-20%\" width=\"140%\" height=\"150%\"><feDropShadow dx=\"0\" dy=\"${z.px(8)}\" stdDeviation=\"${z.px(9)}\" flood-opacity=\"0.35\"/></filter>\n")
+        s.body.push("<rect${place(win)}$round fill=\"${css(t.background)}\" filter=\"url(#shadow)\"/>\n")
+    }
+    s.body.push("<g clip-path=\"url(#window)\">\n")
+    s.fill(win, t.background, 1.0)
+    let line = z.px(1)
+    if d.shot.window {
+        let bottom = win.y0 + d.bar
+        s.fill(paint.Rect { y1: bottom, ..win }, t.tab_bar, 1.0)
+        s.fill(paint.Rect { y0: bottom - line, y1: bottom, ..win }, t.border, 1.0)
+        for i in 0..LIGHTS.len() {
+            s.body.push("<circle cx=\"${win.x0 + z.px(28) + i.to_i64() * z.px(21)}\" cy=\"${win.y0 + d.bar / 2}\" r=\"${decimal(6.5 * z.k)}\" fill=\"${css(paint.rgb(LIGHTS[i]))}\"/>\n")
+        }
+        let (name, x) = d.window_title()
+        s.text(d.small, fonts, SMALL_PX * z.k, name, x, d.small.baseline(win.y0, d.bar), paint.readable(t.line_number, t.tab_bar))
+    }
+    let oy = win.y0 + d.bar
+    let below = oy + d.tab_h
+    if d.shot.tab {
+        let (name, tab_w) = d.tab()
+        let end = win.x0 + tab_w
+        s.fill(paint.Rect { y0: oy, y1: below, ..win }, t.tab_bar, 1.0)
+        s.fill(paint.Rect { x0: win.x0, y0: oy, x1: end, y1: below }, t.tab, 1.0)
+        s.fill(paint.Rect { x0: win.x0, y0: oy, x1: end, y1: oy + z.px(2) }, t.accent, 1.0)
+        s.fill(paint.Rect { x0: end, y0: oy, x1: end + line, y1: below }, t.border, 1.0)
+        s.fill(paint.Rect { x0: end, y0: below - line, x1: win.x1, y1: below }, t.border, 1.0)
+        let icon = icon_for(d.shot.title)
+        let base = d.icons.baseline(oy, d.tab_h)
+        s.glyph(d.icons, icon_fonts, ICON_PX * z.k, icon.glyph, win.x0 + z.px(TAB_PAD), base, paint.rgb(icon.color), 0.0)
+        s.glyph(d.icons, icon_fonts, ICON_PX * z.k, CLOSE, end - z.px(TAB_PAD) - d.icons.advance, base, t.line_number, 0.0)
+        s.text(d.code, fonts, CODE_PX * z.k, name, win.x0 + z.px(TAB_PAD) + d.icons.advance + z.px(TAB_GAP), d.code.baseline(oy, d.tab_h), t.title)
+    }
+    if d.shot.numbers { s.fill(paint.Rect { x0: win.x0 + d.gutter, y0: below, x1: win.x0 + d.gutter + line, y1: win.y1 }, t.gutter_rule, 1.0) }
+    d.svg_code(mut s, fonts)
+    s.body.push("</g>\n")
+    s.body.push("<rect${place(win)}$round fill=\"none\" stroke=\"${css(t.border)}\" stroke-width=\"$line\"/>\n")
+
+    let (x, y) = d.below_at()
+    if !d.note.is_empty() {
+        s.text(d.small, fonts, SMALL_PX * z.k, d.note, x, y + d.small.ascent, d.page_ink(t.line_number))
+        y += d.note_h
+    }
+    for text in d.caption {
+        s.text(d.code, fonts, CODE_PX * z.k, text, x, d.code.baseline(y, d.line_h), d.page_ink(t.title))
+        y += d.line_h
+    }
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${d.width}\" height=\"${d.height}\" viewBox=\"0 0 ${d.width} ${d.height}\">\n<title>${escaped(d.shot.title)}</title>\n<defs>\n${s.defs}</defs>\n${s.body}</svg>\n"
+}
+
+/// The rows of code, in the order [[Drawing.content]] paints them.
+priv fn Drawing.svg_code(d: Drawing, mut s: Svg, fonts: Fonts) {
+    let t = d.shot.theme
+    let z = d.z
+    let win = d.win
+    let line = z.px(1)
+    let px = CODE_PX * z.k
+    let code_left = if d.shot.numbers { win.x0 + d.gutter + line } else { win.x0 }
+    for p in d.rows {
+        let row = paint.Rect { y0: p.y0, y1: p.y1, ..win }
+        if p.marked {
+            s.fill(paint.Rect { x0: code_left, ..row }, t.mark, 0.05)
+            s.fill(paint.Rect { x1: code_left - line, ..row }, t.mark, 0.16)
+            s.fill(paint.Rect { x1: win.x0 + z.px(MARK_BAR), ..row }, t.mark, 1.0)
+        } else if p.change is .Added {
+            s.fill(paint.Rect { x0: code_left, ..row }, t.added, 0.12)
+        } else if p.change is .Deleted {
+            s.fill(paint.Rect { x0: code_left, ..row }, t.deleted, 0.12)
+        }
+    }
+    let corner = z.px(MARK_CORNER)
+    for b in d.marks { s.body.push("<rect${place(paint.Rect { x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1 })} rx=\"$corner\" fill=\"${css(t.mark_fill)}\"/>\n") }
+
+    let number_x = win.x0 + d.gutter - z.px(GUTTER_RIGHT)
+    for p in d.rows {
+        match p.row {
+            .Gap(n) => {
+                let row = paint.Rect { y0: p.y0, y1: p.y1, ..win }
+                s.fill(row, t.gap, 1.0)
+                s.fill(paint.Rect { y1: p.y0 + line, ..row }, t.gutter_rule, 1.0)
+                s.fill(paint.Rect { y0: p.y1 - line, ..row }, t.gutter_rule, 1.0)
+                let label = gap_label(n)
+                s.text(d.small, fonts, SMALL_PX * z.k, label, win.x0 + (win.width() - d.small.width(label)) / 2, d.small.baseline(p.y0, p.y1 - p.y0), paint.readable(t.line_number, t.gap))
+            }
+            .Text { line, from, to } => {
+                let l = d.source.lines[line]
+                let base = d.code.baseline(p.y0, d.line_h)
+                let fade = if d.shot.focus && !p.marked { FADE } else { 0.0 }
+                if d.shot.numbers && from == 0 {
+                    let text = "${l.number}"
+                    s.text(d.code, fonts, px, text, number_x - d.code.width(text), base, paint.mix(if p.marked { t.title } else { t.line_number }, t.background, fade / 2.0))
+                } else if d.shot.numbers {
+                    s.text(d.code, fonts, px, "↩", number_x - d.code.advance, base, paint.readable(t.line_number, t.background))
+                }
+                if !(p.change is .None) && from == 0 && d.source.language != "diff" {
+                    let added = p.change is .Added
+                    s.text(d.code, fonts, px, if added { "+" } else { "-" }, win.x0 + d.code_x - d.code.advance * 3 / 2, base, if added { t.added } else { t.deleted })
+                }
+                for i in from..to {
+                    let cell = l.cells[i]
+                    // A hidden character is not even in the file.
+                    if cell.code == ' ' || cell.code == REST || (p.redacted && is_redacted(d.shot.redactions, l.number, i)) { continue }
+                    s.glyph(d.code, fonts, px, cell.code, win.x0 + d.code_x + (i - from).to_i64() * d.code.advance, base, paint.mix(t.ink(cell.tone), t.background, fade), fade)
+                }
+            }
+        }
+    }
+    for b in d.marks { s.body.push("<rect${place(paint.Rect { x0: b.x0 + 1, y0: b.y0 + 1, x1: b.x1 - 1, y1: b.y1 - 1 })} rx=\"$corner\" fill=\"none\" stroke=\"${css(t.mark)}\" stroke-width=\"${z.px(MARK_BORDER)}\"/>\n") }
+    for b in d.redactions {
+        s.body.push("<rect${place(paint.Rect { x0: b.x0, y0: b.y0 + z.px(5), x1: b.x1, y1: b.y1 - z.px(5) })} rx=\"$corner\" stroke=\"${css(t.border)}\" stroke-width=\"$line\"/>\n")
+    }
+}
+
+priv fn Svg.fill(mut s: Svg, r: paint.Rect, color: paint.Rgb, alpha: f64) {
+    let opacity = if alpha < 1.0 { " fill-opacity=\"${decimal(alpha)}\"" } else { "" }
+    s.body.push("<rect${place(r)} fill=\"${css(color)}\"$opacity/>\n")
+}
+
+priv fn Svg.text(mut s: Svg, face: Face, fonts: Fonts, px: f64, text: str, x: i64, base: i64, ink: paint.Rgb) {
+    let pen = x
+    for c in text.chars() {
+        if c != ' ' { s.glyph(face, fonts, px, c, pen, base, ink, 0.0) }
+        pen += face.advance * cells_of(c).to_i64()
+    }
+}
+
+/// Draws `code`, defining its outline the first time it is used at this size.
+priv fn Svg.glyph(mut s: Svg, face: Face, fonts: Fonts, px: f64, code: u32, x: i64, base: i64, ink: paint.Rgb, fade: f64) {
+    let id = "g${std.f64.round(px).to_u64()}-$code"
+    if !s.known.contains(id) {
+        s.define(face, fonts, px, code, id)
+        let _ = s.known.insert(id.clone())
+    }
+    let opacity = if fade > 0.0 && face.picture(code) is .Some(_) { " opacity=\"${decimal(1.0 - fade)}\"" } else { "" }
+    s.body.push("<use href=\"#$id\" x=\"$x\" y=\"$base\" fill=\"${css(ink)}\"$opacity/>\n")
+}
+
+priv fn Svg.define(mut s: Svg, face: Face, fonts: Fonts, px: f64, code: u32, id: str) {
+    let k: u64 = 0
+    let count = fonts.list.len()
+    while k < count && glyph_in(fonts.list[k], code) is .None { k += 1 }
+    // A code with a style is in no other font than its own.
+    if code >= BOLD { k = 0 }
+    let font = fonts.nth(k, code)
+    let gid = glyph_in(font, code) ?? 0
+    let room = (face.advance * cells_of(code).to_i64()).to_f64()
+    if face.picture(code) is .Some(p) && font.picture(gid) is .Some(whole) {
+        s.defs.push("<image id=\"$id\" y=\"${face.picture_top(p)}\" width=\"${p.width}\" height=\"${p.height}\" href=\"data:image/png;base64,${std.enc.base64_str(whole.png, .Standard)}\"/>\n")
+        return
+    }
+    // The same fit as [[truetype.Face.load_in]].
+    let scale = px / font.units_per_em.to_f64()
+    let left = 0.0
+    if k > 0 && k < count {
+        let natural = font.advance(gid).to_f64() * scale
+        if natural > room { scale *= room / natural } else { left = (room - natural) / 2.0 }
+    }
+    let segments: Vec<truetype.Segment> = font.outline(gid) catch { _ => [] }
+    s.defs.push("<path id=\"$id\" d=\"")
+    let at: Option<(f64, f64)> = .None
+    for g in segments {
+        let joined = if at is .Some(p) { p.0 == g.x0 && p.1 == g.y0 } else { false }
+        if !joined { s.defs.push("M${decimal(g.x0 * scale + left)} ${decimal(0.0 - g.y0 * scale)}") }
+        if g.cx == g.x1 && g.cy == g.y1 {
+            s.defs.push("L${decimal(g.x1 * scale + left)} ${decimal(0.0 - g.y1 * scale)}")
+        } else {
+            s.defs.push("Q${decimal(g.cx * scale + left)} ${decimal(0.0 - g.cy * scale)} ${decimal(g.x1 * scale + left)} ${decimal(0.0 - g.y1 * scale)}")
+        }
+        at = .Some((g.x1, g.y1))
+    }
+    s.defs.push("\"/>\n")
+}
+
+priv fn place(r: paint.Rect) -> str { " x=\"${r.x0}\" y=\"${r.y0}\" width=\"${r.width()}\" height=\"${r.height()}\"" }
+
+priv fn css(c: paint.Rgb) -> str {
+    let out = "#"
+    for v in [c.r, c.g, c.b] { std.text.push_hex_u64(mut out, v.to_u64(), 2) }
+    move out
+}
+
+/// `v` with up to two decimals.
+priv fn decimal(v: f64) -> str {
+    let n = std.f64.round(v * 100.0).to_i64()
+    let sign = if n < 0 { "-" } else { "" }
+    let whole = std.num.max(n, 0 - n)
+    let cents = whole % 100
+    if cents == 0 { return "$sign${whole / 100}" }
+    if cents % 10 == 0 { return "$sign${whole / 100}.${cents / 10}" }
+    "$sign${whole / 100}.${if cents < 10 { "0" } else { "" }}$cents"
+}
+
+priv fn escaped(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }

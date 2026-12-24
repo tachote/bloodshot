@@ -1,0 +1,79 @@
+namespace truetype
+
+/// A glyph kept as a PNG file, the way color emoji are.
+pub struct Picture {
+    pub png: Vec<u8>
+    /// Pixels per em the picture was made for.
+    pub ppem: u64
+    /// Pixels from the pen to the picture's left side.
+    pub left: i64
+    /// Pixels from the baseline to its top side, when the font says so: positive is above it.
+    pub top: Option<i64>
+}
+
+/// The picture of glyph `gid` in the font's largest strike, from `CBDT` or `sbix`. `.None` when it has none.
+pub fn Font.picture(f: Font, gid: u64) -> Option<Picture> {
+    let found: Option<Picture> = try { f.cbdt_picture(gid)? } catch { _ => .None }
+    if found is .Some(_) { return move found }
+    try { f.sbix_picture(gid)? } catch { _ => .None }
+}
+
+priv fn bytes(d: [u8], at: u64, len: u64) -> Vec<u8> fails { Error } {
+    if at > d.len() || len > d.len() - at { fail Error.Truncated }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    out.push_bytes(d[at..at + len])
+    move out
+}
+
+priv fn Font.cbdt_picture(f: Font, gid: u64) -> Option<Picture> fails { Error } {
+    let d: [u8] = f.data
+    let index = table(d, f.start, b"CBLC")?
+    let data = table(d, f.start, b"CBDT")?
+    let best: Option<Picture> = .None
+    for s in 0..u32_at(d, index.at + 4)? {
+        let size = index.at + 8 + s * 48
+        let ppem = u8_at(d, size + 45)?
+        if gid < u16_at(d, size + 40)? || gid > u16_at(d, size + 42)? { continue }
+        if best is .Some(b) && b.ppem >= ppem { continue }
+        let ranges = index.at + u32_at(d, size)?
+        for i in 0..u32_at(d, size + 8)? {
+            let first = u16_at(d, ranges + i * 8)?
+            if gid < first || gid > u16_at(d, ranges + i * 8 + 2)? { continue }
+            let sub = ranges + u32_at(d, ranges + i * 8 + 4)?
+            let kind = u16_at(d, sub)?
+            let format = u16_at(d, sub + 2)?
+            let k = gid - first
+            let (from, to) = if kind == 1 {
+                (u32_at(d, sub + 8 + k * 4)?, u32_at(d, sub + 12 + k * 4)?)
+            } else if kind == 3 {
+                (u16_at(d, sub + 8 + k * 2)?, u16_at(d, sub + 10 + k * 2)?)
+            } else { continue }
+            if from >= to { continue }
+            let at = data.at + u32_at(d, sub + 4)? + from
+            // Small metrics take 5 bytes and big ones 8; both start with height, width, left and top.
+            let skip: u64 = if format == 17 { 5 } else if format == 18 { 8 } else { continue }
+            let left = u8_at(d, at + 2)?.to_u8().to_i8().to_i64()
+            let top = u8_at(d, at + 3)?.to_u8().to_i8().to_i64()
+            best = .Some(Picture { png: bytes(d, at + skip + 4, u32_at(d, at + skip)?)?, ppem, left, top: .Some(top) })
+        }
+    }
+    move best
+}
+
+priv fn Font.sbix_picture(f: Font, gid: u64) -> Option<Picture> fails { Error } {
+    let d: [u8] = f.data
+    let sbix = table(d, f.start, b"sbix")?
+    let best: Option<Picture> = .None
+    for s in 0..u32_at(d, sbix.at + 4)? {
+        let strike = sbix.at + u32_at(d, sbix.at + 8 + s * 4)?
+        let ppem = u16_at(d, strike)?
+        if best is .Some(b) && b.ppem >= ppem { continue }
+        let from = u32_at(d, strike + 4 + gid * 4)?
+        let to = u32_at(d, strike + 8 + gid * 4)?
+        if to < from + 8 { continue }
+        let at = strike + from
+        if u32_at(d, at + 4)? != 0x706e6720 { continue }
+        best = .Some(Picture { png: bytes(d, at + 8, to - from - 8)?, ppem, left: i16_at(d, at)?, top: .None })
+    }
+    move best
+}

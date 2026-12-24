@@ -1,0 +1,211 @@
+namespace paint
+
+/// A small picture with alpha, such as an emoji: `0xAABBGGRR`, not premultiplied, row by row.
+pub struct Picture { pub width: u64, pub height: u64, pub pixels: Vec<u32> }
+
+/// A picture from RGBA bytes.
+pub fn Picture.from_rgba(width: u64, height: u64, rgba: [u8]) -> Picture requires rgba.len() == width * height * 4 {
+    let pixels: Vec<u32> = Vec.with_capacity(width * height)
+    for i in 0..width * height {
+        pixels.push(rgba[i * 4].to_u32() | (rgba[i * 4 + 1].to_u32() << 8) | (rgba[i * 4 + 2].to_u32() << 16) | (rgba[i * 4 + 3].to_u32() << 24))
+    }
+    Picture { width, height, pixels: move pixels }
+}
+
+/// The picture at another size. Each new pixel is the average of the ones it covers, which is right for
+/// shrinking and blocky for enlarging.
+pub fn Picture.resized(p: Picture, width: u64, height: u64) -> Picture requires width > 0 && height > 0 {
+    let pixels: Vec<u32> = Vec.with_capacity(width * height)
+    for y in 0..height {
+        let y0 = y * p.height / height
+        let y1 = std.num.max((y + 1) * p.height / height, y0 + 1)
+        for x in 0..width {
+            let x0 = x * p.width / width
+            let x1 = std.num.max((x + 1) * p.width / width, x0 + 1)
+            // Weighted by alpha, so that clear pixels lend no color.
+            let sums: [u64; 4] = [0, 0, 0, 0]
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let v = p.pixels[sy * p.width + sx].to_u64()
+                    let a = v >> 24
+                    sums[0] += (v & 255) * a
+                    sums[1] += ((v >> 8) & 255) * a
+                    sums[2] += ((v >> 16) & 255) * a
+                    sums[3] += a
+                }
+            }
+            let a = sums[3]
+            if a == 0 {
+                pixels.push(0)
+                continue
+            }
+            let n = (y1 - y0) * (x1 - x0)
+            pixels.push(((sums[0] / a) | ((sums[1] / a) << 8) | ((sums[2] / a) << 16) | ((a / n) << 24)).to_u32())
+        }
+    }
+    Picture { width, height, pixels: move pixels }
+}
+
+/// Draws `p` with its top-left corner at `(x, y)`, mixed toward `veil` by `fade`, from 0 to 1.
+pub fn Canvas.place(mut c: Canvas, x: i64, y: i64, p: Picture, veil: Rgb, fade: f64) {
+    for j in 0..p.height {
+        for i in 0..p.width {
+            let v = p.pixels[j * p.width + i]
+            let ink = mix(rgb(((v & 255) << 16) | (v & 0xff00) | ((v >> 16) & 255)), veil, fade)
+            c.blend(x + i.to_i64(), y + j.to_i64(), ink, (v >> 24).to_f64() / 255.0)
+        }
+    }
+}
+
+/// Paints the part of `r` that the canvas shows with `p`, enlarged or shrunk until it covers a page
+/// `width` by `height` and centred on it. Each pixel is the average of what it covers of the picture,
+/// and one that covers less than a pixel is read between its neighbors.
+@overflow(wrap)
+pub fn Canvas.cover(mut c: Canvas, p: Picture, width: u64, height: u64, r: Rect) requires p.width > 0 && p.height > 0 {
+    let k = clip(c, r)
+    if k.x0 >= k.x1 || k.y0 >= k.y1 { return }
+    let step = 1.0 / std.f64.max(width.to_f64() / p.width.to_f64(), height.to_f64() / p.height.to_f64())
+    let left = (p.width.to_f64() - width.to_f64() * step) / 2.0
+    let top = (p.height.to_f64() - height.to_f64() * step) / 2.0
+    // Which columns each pixel takes from, and where its share of the list ends.
+    let columns: Vec<Share> = []
+    let ends: Vec<u64> = []
+    for x in k.x0..k.x1 {
+        shares(left + x.to_f64() * step, step, p.width, mut columns)
+        ends.push(columns.len())
+    }
+    // Rows of the picture at their final width, by channel, and the sum of those a row of the page
+    // takes from. Rows next to each other share theirs, so the last two are kept.
+    let n = ends.len()
+    let lane = (n + 7) / 8 * 8
+    let size = lane * 4
+    let wide: Vec<f32> = Vec.filled(size * 2, 0.0)
+    let held: [u64; 2] = [p.height, p.height]
+    let sum: Vec<f32> = Vec.filled(size, 0.0)
+    let lines: Vec<Share> = []
+    let solid = std.simd.f32x8.splat(254.9)
+    let half = std.simd.f32x8.splat(0.5)
+    for y in k.y0..k.y1 {
+        lines.clear()
+        shares(top + y.to_f64() * step, step, p.height, mut lines)
+        std.slice.fill(mut sum.view_of_mut(), 0.0)
+        for line in lines {
+            let slot = line.at % 2
+            if held[slot] != line.at {
+                p.widen(line.at, columns, ends, lane, mut wide.slice_mut(slot * size, (slot + 1) * size))
+                held[slot] = line.at
+            }
+            let part = std.simd.f32x8.splat(line.part)
+            let i: u64 = 0
+            while i < size {
+                let more = std.simd.f32x8.load_slice(wide, slot * size + i) * part
+                (std.simd.f32x8.load_slice(sum, i) + more).store_slice(mut sum, i)
+                i += 8
+            }
+        }
+        let at = index(c, k.x0, y)
+        let x: u64 = 0
+        while x < n {
+            let alpha = std.simd.f32x8.load_slice(sum, lane * 3 + x)
+            if x + 8 <= n && (alpha >= solid).all() {
+                let red = (std.simd.f32x8.load_slice(sum, x) + half).to_u32()
+                let green = (std.simd.f32x8.load_slice(sum, lane + x) + half).to_u32()
+                let blue = (std.simd.f32x8.load_slice(sum, lane * 2 + x) + half).to_u32()
+                (red | (green << 8) | (blue << 16)).store_slice(mut c.pixels, at + x)
+                x += 8
+                continue
+            }
+            for i in x..std.num.min(x + 8, n) {
+                let a = sum[lane * 3 + i]
+                if a <= 0.0 { continue }
+                // The channels were weighted by their opacity.
+                let whole = 255.0 / a
+                let color = Rgb { r: channel(sum[i] * whole), g: channel(sum[lane + i] * whole), b: channel(sum[lane * 2 + i] * whole) }
+                // Adding up fractions can fall a hair short of solid.
+                c.blend(k.x0 + i.to_i64(), y, color, if a >= 254.9 { 1.0 } else { a.to_f64() / 255.0 })
+            }
+            x += 8
+        }
+    }
+}
+
+@inline
+priv fn channel(v: f32) -> u8 { std.num.min((v + 0.5).to_u32(), 255).to_u8() }
+
+/// A row or a column of a picture, and how much of a new pixel is made of it.
+@derive(Copy)
+priv struct Share { at: u64, part: f32 }
+
+/// Adds what the stretch of length `step` at `from` takes from each of `size` rows or columns. The parts
+/// add up to 1, and what falls outside is taken from the edge.
+priv fn shares(from: f64, step: f64, size: u64, mut out: Vec<Share>) {
+    let span = std.f64.max(step, 1.0)
+    // Centred on the same place when it had to grow.
+    let start = from - (span - step) / 2.0
+    let end = start + span
+    for j in std.f64.floor(start).to_i64()..std.f64.ceil(end).to_i64() {
+        let part = (std.f64.min(end, j.to_f64() + 1.0) - std.f64.max(start, j.to_f64())) / span
+        out.push(Share { at: std.num.min(std.num.max(j, 0), size.to_i64() - 1).to_u64(), part: part.to_f32() })
+    }
+}
+
+/// Row `y` at its new width: reds, greens, blues and opacities, `lane` of each. Colors are weighted by
+/// their opacity.
+@overflow(wrap)
+priv fn Picture.widen(p: Picture, y: u64, columns: [Share], ends: [u64], lane: u64, mut out: [f32]) {
+    let row = p.pixels.view_of()[y * p.width..(y + 1) * p.width]
+    let next: u64 = 0
+    for x in 0..ends.len {
+        let r: f32 = 0.0
+        let g: f32 = 0.0
+        let b: f32 = 0.0
+        let a: f32 = 0.0
+        while next < ends[x] {
+            let s = columns[next]
+            let v = row[s.at]
+            let alpha = (v >> 24).to_f32() * s.part
+            let part = if v >= 0xff00_0000 { s.part } else { alpha / 255.0 }
+            r += (v & 255).to_f32() * part
+            g += ((v >> 8) & 255).to_f32() * part
+            b += ((v >> 16) & 255).to_f32() * part
+            a += alpha
+            next += 1
+        }
+        out[x] = r
+        out[lane + x] = g
+        out[lane * 2 + x] = b
+        out[lane * 3 + x] = a
+    }
+}
+
+/// Fills the band with a gradient from `a` on the left to `b` on the right. Every row is the same, so
+/// it costs an encoder next to nothing.
+pub fn Canvas.fill_across(mut c: Canvas, a: Rgb, b: Rgb) {
+    if c.height == 0 { return }
+    let last = std.num.max(c.width, 2) - 1
+    for x in 0..c.width { c.pixels[c.width + x] = packed(mix(a, b, x.to_f64() / last.to_f64())) }
+    for y in 2..=c.height { c.pixels.copy_within(y * c.width, c.width, c.width) }
+}
+
+/// Works out what was painted from the same drawing on black and on white, as `0xAABBGGRR` in `out`.
+pub fn see_through(black: [u32], white: [u32], mut out: Vec<u32>) requires black.len() == white.len() {
+    out.clear()
+    for i in 0..black.len() {
+        let b = black[i]
+        let w = white[i]
+        if b == w {
+            out.push(b | 0xff00_0000)
+            continue
+        }
+        // What the page shows through is the part of white that is missing from black.
+        let clear = std.num.min(((w >> 8) & 255) - std.num.min((b >> 8) & 255, (w >> 8) & 255), 255)
+        let a = 255 - clear
+        if a == 0 {
+            out.push(0)
+            continue
+        }
+        let v: u32 = a << 24
+        for shift in [0u32, 8, 16] { v |= std.num.min((((b >> shift) & 255) * 255 + a / 2) / a, 255) << shift }
+        out.push(v)
+    }
+}

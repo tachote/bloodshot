@@ -1,0 +1,27 @@
+/// blood run hello.main
+namespace hello
+
+const TEXT: str = "Hello from Blood"
+const MARGIN: i64 = 48
+
+pub fn main() needs { std.sys.Fs } fails { jetbrains_mono.Error, truetype.Error, std.sys.IoError } {
+    let font = truetype.Font.parse(jetbrains_mono.regular()?)?
+    let face = truetype.Face.new(font, 64.0)
+    let _ = face.load_text(font, TEXT)
+
+    let width = std.f64.ceil(face.width(TEXT)).to_i64() + MARGIN * 4
+    let height = face.ascent + face.descent + MARGIN * 4
+    let c = paint.Canvas.new(width.to_u64(), height.to_u64(), paint.rgb(0xe8eaed))
+    let card = paint.Rect { x0: MARGIN, y0: MARGIN, x1: width - MARGIN, y1: height - MARGIN }
+    c.shadow(card, 16.0, paint.Shadow { offset: 8, spread: 30.0, peak: 0.25, power: 2.0 })
+    c.fill_rounded(card, 16.0, paint.rgb(0x1e1e2e), 1.0)
+
+    let pen = (MARGIN * 2).to_f64()
+    for code in TEXT.chars() {
+        let g = face.glyph(code)
+        let x = std.f64.round(pen).to_i64() + g.mask.left
+        c.stamp(x, MARGIN * 2 + face.ascent + g.mask.top, g.mask.width, g.mask.coverage, paint.rgb(0xf38ba8))
+        pen += g.advance
+    }
+    std.sys.Fs.write_atomic("hello.png", flatpng.encode(c.width, c.height, c.rows()))?
+}

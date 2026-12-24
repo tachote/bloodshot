@@ -1,0 +1,12 @@
+/// Draws a line of text on a card and saves it as a PNG, with this repository's packages.
+Package {
+    name: "hello"
+    entry: "hello.main"
+    caps: [.Fs]
+    deps: [
+        Dep { name: "flatpng" }
+        Dep { name: "jetbrains_mono" }
+        Dep { name: "paint" }
+        Dep { name: "truetype" }
+    ]
+}

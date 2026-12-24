@@ -1,0 +1,203 @@
+namespace bloodshot
+
+/// Why a capture stopped and how to get past it. The exit status is 2 for a wrong option and 1 for
+/// anything else.
+@derive(Eq, Show)
+pub struct Failure { pub status: u8, pub message: str, pub help: str }
+
+pub fn usage(message: str, help: str) -> Failure { Failure { status: 2, message: message.clone(), help: help.clone() } }
+pub fn bad_input(message: str, help: str) -> Failure { Failure { status: 1, message: message.clone(), help: help.clone() } }
+/// Something that only a bug can cause.
+pub fn broken(message: str) -> Failure { bad_input(message, "This is a bug: report it at https://github.com/tachote/bloodshot/issues") }
+
+/// One line of the source as it is drawn: tabs are spaces and invisible characters are gone, so a
+/// character is a cell, or two when it is wide.
+pub struct Line {
+    pub number: u64
+    pub text: str
+    pub cells: Vec<Cell>
+    pub change: Change
+}
+
+/// What a diff, or whoever asked for the picture, says happened to a line.
+@derive(Copy, Eq, Show)
+pub enum Change { None, Added, Deleted }
+
+/// The code of the second cell of a wide character.
+pub const REST: u32 = 0
+
+@derive(Copy, Eq, Show)
+pub struct Cell {
+    pub code: u32
+    /// Byte offset of the character in `Line.text`.
+    pub at: u64
+    pub tone: syntax.Tone
+}
+
+pub struct Source {
+    pub lines: Vec<Line>
+    pub language: str
+    /// Characters left out because they draw nothing: bidi controls, zero-width marks and the like.
+    pub invisible: u64
+}
+
+const TAB: u64 = 4
+
+/// Characters with no cell of their own. Trojan Source attacks hide behind them.
+fn is_invisible(c: u32) -> bool {
+    (c < 32 && c != 9) || (c >= 0x7F && c < 0xA0) || c == 0xAD || (c >= 0x300 && c < 0x370) || c == 0x61C
+        || (c >= 0x200B && c <= 0x200F) || (c >= 0x202A && c <= 0x202E) || (c >= 0x2060 && c <= 0x206F)
+        || (c >= 0xFE00 && c <= 0xFE0F) || c == 0xFEFF || (c >= 0xE0000 && c < 0xE0200)
+}
+
+/// `raw` without invisible characters and with its tabs expanded, and how many were dropped.
+pub fn clean(raw: str) -> (str, u64) {
+    let out: str = ""
+    let column: u64 = 0
+    let dropped: u64 = 0
+    let from: u64 = 0
+    while from < raw.len() {
+        let step = std.text.decode_char(raw, from)
+        let end = from + step.len
+        if step.c == 9 {
+            let pad = TAB - column % TAB
+            for _ in 0..pad { out.push(" ") }
+            column += pad
+        } else if is_invisible(step.c) {
+            // A carriage return only ends the line.
+            if step.c != 13 { dropped += 1 }
+        } else {
+            out.push(raw[from..end])
+            column += cells_of(step.c)
+        }
+        from = end
+    }
+    (move out, dropped)
+}
+
+pub fn Source.read(text: str, language: str, first_line: u64) -> Source {
+    let lines: Vec<Line> = []
+    let invisible: u64 = 0
+    let lexer = codelex.Highlighter.new(language)
+    let patch = Patch { after: codelex.Highlighter.new("text"), before: codelex.Highlighter.new("text"), language: "text", open: false, old: 0, new: 0 }
+    let raw = text.split("\n")
+    // The newline that ends the file does not start another line.
+    let count = if raw.len() > 1 && raw[raw.len() - 1].is_empty() { raw.len() - 1 } else { raw.len() }
+    for i in 0..count {
+        let (shown, dropped) = clean(raw[i])
+        invisible += dropped
+        let spans: Vec<syntax.Span> = []
+        let change: Change = .None
+        if language == "diff" { change = patch.line(mut lexer, shown, mut spans) } else { lexer.line(shown, mut spans) }
+        let cells: Vec<Cell> = []
+        let s: u64 = 0
+        let at: u64 = 0
+        while at < shown.len() {
+            let step = std.text.decode_char(shown, at)
+            while s < spans.len() && spans[s].end <= at { s += 1 }
+            let tone = if s < spans.len() && spans[s].start <= at { spans[s].tone } else { syntax.Tone.Plain }
+            cells.push(Cell { code: step.c, at, tone })
+            if cells_of(step.c) == 2 { cells.push(Cell { code: REST, at, tone }) }
+            at += step.len
+        }
+        lines.push(Line { number: first_line + i, text: move shown, cells: move cells, change })
+    }
+    Source { lines: move lines, language: language.clone(), invisible }
+}
+
+/// Colors the code inside a diff in the language of the file each part changes.
+priv struct Patch {
+    // The file after the change and before it: a string left open in one is not open in the other.
+    after: codelex.Highlighter
+    before: codelex.Highlighter
+    language: str
+    /// Whether an `@@` line came and its hunk goes on.
+    open: bool
+    /// Lines of each file still to come in this hunk, as its `@@` line announced.
+    old: u64
+    new: u64
+}
+
+priv fn Patch.line(mut p: Patch, mut plain: codelex.Highlighter, line: str, mut spans: Vec<syntax.Span>) -> Change {
+    if p.open && !p.goes_on(line) {
+        p.open = false
+        // Outside a hunk again, where `---` is a header and not a deletion.
+        plain = codelex.Highlighter.new("diff")
+    }
+    if !p.open {
+        plain.line(line, mut spans)
+        if line.starts_with("+++ ") || line.starts_with("--- ") {
+            // `+++ /dev/null` names no language, and then the one from `---` stays.
+            if codelex.from_path(line[4..].trim()) is .Some(l) { p.language = l.clone() }
+        } else if line.starts_with("@@ ") {
+            let words = line.split(" ")
+            p.old = if words.len() > 2 { hunk_size(words[1]) } else { 0 }
+            p.new = if words.len() > 2 { hunk_size(words[2]) } else { 0 }
+            p.open = true
+            p.after = codelex.Highlighter.new(p.language)
+            p.before = codelex.Highlighter.new(p.language)
+        }
+        // A patch cut out of its file has no `@@`, but its signs still mean the same.
+        let sign = !line.starts_with("+++") && !line.starts_with("---") && line != "-- "
+        return if sign && line.starts_with("+") { .Added } else if sign && line.starts_with("-") { .Deleted } else { .None }
+    }
+    let change: Change = if line.starts_with("+") { .Added } else if line.starts_with("-") { .Deleted } else { .None }
+    if line.starts_with("\\") {
+        plain.line(line, mut spans)
+        return .None
+    }
+    if !(change is .Added) { p.old -= std.num.min(p.old, 1) }
+    if !(change is .Deleted) { p.new -= std.num.min(p.new, 1) }
+    if p.language == "text" || line.is_empty() {
+        plain.line(line, mut spans)
+        return change
+    }
+    let code: str = line[1..].clone()
+    let inner: Vec<syntax.Span> = []
+    if change is .Deleted {
+        p.before.line(code, mut inner)
+    } else {
+        p.after.line(code, mut inner)
+        if change is .None {
+            let unused: Vec<syntax.Span> = []
+            p.before.line(code, mut unused)
+        }
+    }
+    let sign: syntax.Tone = match change { .Added => .Addition, .Deleted => .Deletion, .None => .Plain }
+    spans.push(syntax.Span { start: 0, end: 1, tone: sign })
+    for s in inner { spans.push(syntax.Span { start: s.start + 1, end: s.end + 1, tone: s.tone }) }
+    change
+}
+
+/// Whether `line` belongs to the open hunk. The count of lines only settles what is ambiguous, because
+/// diffs get trimmed by hand to be shown.
+priv fn Patch.goes_on(p: Patch, line: str) -> bool {
+    if line.is_empty() { return true }
+    if !(line.starts_with(" ") || line.starts_with("+") || line.starts_with("-") || line.starts_with("\\")) { return false }
+    // `--- a` starts another file, unless a deleted `-- a` is still due. `-- ` ends a mailed patch.
+    p.old + p.new > 0 || !(line.starts_with("--- ") || line.starts_with("+++ ") || line == "-- ")
+}
+
+/// The length in `-12,7` or `+12`.
+priv fn hunk_size(range: str) -> u64 {
+    let parts = range.split(",")
+    if parts.len() < 2 { 1 } else { std.num.parse_u64(parts[1]) catch { _ => 0 } }
+}
+
+/// The cell where character number `column` starts, counting from 0, or the count of cells past the end.
+pub fn Line.cell_of(l: Line, column: u64) -> u64 {
+    let left = column
+    for i in 0..l.cells.len() {
+        if l.cells[i].code == REST { continue }
+        if left == 0 { return i }
+        left -= 1
+    }
+    l.cells.len()
+}
+
+/// The cell that holds byte `at`, or the count of cells at the end of the line.
+pub fn Line.cell_at(l: Line, at: u64) -> u64 {
+    let n: u64 = 0
+    while n < l.cells.len() && l.cells[n].at < at { n += 1 }
+    n
+}

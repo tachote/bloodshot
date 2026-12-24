@@ -1,0 +1,22 @@
+/// JetBrains Mono, for programs that draw text and cannot count on a font being installed.
+namespace jetbrains_mono
+
+/// The embedded copy does not unpack. It cannot happen in a build whose tests pass.
+@derive(Copy, Eq, Show)
+pub enum Error { Corrupt }
+
+/// JetBrains Mono Regular as a TrueType file. Every call unpacks it again.
+pub fn regular() -> Vec<u8> fails { Error } { unpacked(REGULAR, REGULAR_SIZE)? }
+
+/// JetBrains Mono Bold. A program that never calls this does not carry it.
+pub fn bold() -> Vec<u8> fails { Error } { unpacked(BOLD, BOLD_SIZE)? }
+
+/// JetBrains Mono Italic. A program that never calls this does not carry it.
+pub fn italic() -> Vec<u8> fails { Error } { unpacked(ITALIC, ITALIC_SIZE)? }
+
+priv fn unpacked(text: str, size: u64) -> Vec<u8> fails { Error } {
+    let packed: Vec<u8> = std.enc.base64_decode_vec(text, .Standard) catch { _ => fail Error.Corrupt }
+    let ttf: Vec<u8> = std.compress.deflate.inflate_raw(packed, size) catch { _ => fail Error.Corrupt }
+    if ttf.len() != size { fail Error.Corrupt }
+    move ttf
+}

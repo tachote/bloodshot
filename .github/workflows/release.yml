@@ -1,0 +1,71 @@
+# Pushing a tag such as v0.1.0 builds the programs and publishes them with their checksums.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.20"
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          # Static programs, which run on any distribution.
+          - { name: linux-x86_64, runner: ubuntu-24.04, target: x86_64-unknown-linux-musl }
+          - { name: linux-arm64, runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { name: macos-arm64, runner: macos-15, target: "" }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: |
+          curl -fsSLO "https://github.com/anomalyco/blood/raw/v$BLOOD_VERSION/tools/install/install.sh"
+          sh install.sh --version "$BLOOD_VERSION"
+          rm install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Install musl
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-dev
+      - run: blood test
+      - name: Build
+        env:
+          TARGET: ${{ matrix.target }}
+        run: blood build bloodshot.main ${TARGET:+--target="$TARGET"} -o bin/bloodshot
+      - name: Check that it draws, and that the tag is its version
+        run: |
+          test "v$(bin/bloodshot -v)" = "$GITHUB_REF_NAME"
+          bin/bloodshot app/main.blood -n 1-20 -o output.png
+          file output.png | grep 'PNG image data'
+      - name: Pack
+        run: |
+          mkdir pack
+          cp bin/bloodshot LICENSE pack/
+          cp pkg/jetbrains_mono/OFL.txt pack/LICENSE-jetbrains-mono.txt
+          cp app/assets/LICENSE-nerd-fonts.txt pack/
+          tar -czf "bloodshot-${{ matrix.name }}.tar.gz" -C pack .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: bloodshot-*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - run: sha256sum bloodshot-*.tar.gz > SHA256SUMS.txt
+      - run: gh release create "$GITHUB_REF_NAME" bloodshot-*.tar.gz SHA256SUMS.txt --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

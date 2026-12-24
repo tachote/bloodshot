@@ -1,0 +1,83 @@
+namespace truetype
+
+priv fn code_font() -> Font fails { Error, jetbrains_mono.Error } { Font.parse(jetbrains_mono.regular()?)? }
+
+test "reads the metrics of JetBrains Mono" {
+    let f = code_font()?
+    assert f.units_per_em == 1000
+    assert f.ascent == 1020
+    assert f.descent == -300
+    assert f.advance(f.glyph_index('M') ?? 0) == 600
+}
+
+test "a code point without a glyph is None" {
+    let f = code_font()?
+    assert f.glyph_index(0x4E2D) == .None
+}
+
+test "coverage adds up to the outline's area" {
+    let f = code_font()?
+    // The shoelace area of every contour, curves included, must equal the summed coverage.
+    for ch in "lLoHg.-".chars() {
+        let gid = f.glyph_index(ch) ?? 0
+        let px = 50.0
+        let scale = px / 1000.0
+        let area = 0.0
+        for s in f.outline(gid)? {
+            area += (s.x0 * s.y1 - s.x1 * s.y0) / 2.0
+            // Area between a quadratic and its chord.
+            area += ((s.cx - s.x0) * (s.y1 - s.y0) - (s.x1 - s.x0) * (s.cy - s.y0)) / 3.0
+        }
+        let mask = f.rasterize(gid, px)?
+        let sum = 0.0
+        for c in mask.coverage { sum += c.to_f64() / 255.0 }
+        let want = std.f64.abs(area) * scale * scale
+        assert std.f64.abs(sum - want) < want * 0.02
+    }
+}
+
+test "a capital sits on the baseline and a space draws nothing" {
+    let f = code_font()?
+    let mask = f.rasterize(f.glyph_index('H') ?? 0, 100.0)?
+    assert mask.top == -73
+    assert mask.top + mask.height.to_i64() == 1
+    assert f.rasterize(f.glyph_index(' ') ?? 0, 100.0)?.width == 0
+}
+
+test "every glyph rasterizes" {
+    let f = code_font()?
+    for gid in 0..f.num_glyphs { let _ = f.rasterize(gid, 26.0)? }
+    assert f.num_glyphs == 1747
+}
+
+test "a truncated font fails instead of trapping" {
+    let whole = jetbrains_mono.regular()?
+    for cut in [0u64, 3, 11, 40, 300, 2000, 20000] {
+        let r = try { let _ = Font.parse(whole.slice(0, cut))?; true } catch { _ => false }
+        assert !r
+    }
+}
+
+test "a face keeps what it loads and says what the font lacks" {
+    let font = code_font()?
+    let f = Face.new(font, 20.0)
+    assert f.load_text(font, "Hola")
+    assert !f.load(font, 0x4E2D)
+    assert f.width("Hola") == 48.0
+    assert f.ascent == 21 && f.descent == 6
+    assert f.glyph('H').mask.width > 0
+    // The box drawn for a missing character.
+    assert f.glyph(0x4E2D).mask.width > 0
+}
+
+test "signs that stand together get the glyphs of a ligature" {
+    let f = code_font()?
+    let l = f.ligatures()
+    assert !l.is_empty()
+    for (text, joins) in [("->", true), ("!==", true), ("==>", true), ("===>", false), ("ab", false), (") ", false)] {
+        let gids: Vec<u64> = [f.glyph_index(c) ?? 0 for c in text.chars()]
+        let plain = gids.clone()
+        l.apply(f, mut gids)
+        assert gids.len() == plain.len() && (gids != plain) == joins
+    }
+}

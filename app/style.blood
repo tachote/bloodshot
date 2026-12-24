@@ -1,0 +1,97 @@
+namespace bloodshot
+
+/// What lies behind the window.
+pub enum Page {
+    /// The theme's own color.
+    Theme
+    Clear
+    Flat(paint.Rgb)
+    /// From left to right.
+    Blend(paint.Rgb, paint.Rgb)
+    Photo(Photo)
+}
+
+/// A picture that covers the page.
+pub struct Photo {
+    pub picture: paint.Picture
+    /// Its average color.
+    pub mean: paint.Rgb
+    /// The file it came from, for an SVG to carry.
+    pub file: Vec<u8>
+    pub kind: str
+}
+
+/// Whether `spec` names a picture file instead of a color.
+priv fn is_photo(spec: str) -> bool {
+    let lower = spec.ascii_lower_str()
+    lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg") || lower.ends_with(".webp")
+}
+
+/// The page `spec` asks for: a picture file, or what [[parse_page]] reads.
+fn read_page(spec: str) -> Page needs { std.sys.Fs } fails { Failure } {
+    if !is_photo(spec) { return parse_page(spec)? }
+    let file: Vec<u8> = std.sys.Fs.read(spec) catch { _ => fail bad_input("cannot read the background `$spec`", "Pass the path of a PNG, JPEG or WebP file") }
+    let art: image.Image = image.decode(file, image.Caps.default()) catch { _ => fail bad_input("`$spec` is not a picture that can be used", "Pass a PNG, a JPEG or a WebP of a common kind") }
+    if art.w == 0 || art.h == 0 { fail bad_input("the background `$spec` is empty", "Pass a PNG, JPEG or WebP file") }
+    let picture = paint.Picture.from_rgba(art.w.to_u64(), art.h.to_u64(), art.pixels)
+    let v = picture.resized(1, 1).pixels[0]
+    // By its first byte, because the name can be wrong.
+    let kind = if file[0] == 0x89 { "png" } else if file[0] == 0xff { "jpeg" } else if file[0] == 'R' { "webp" } else { fail bad_input("`$spec` is not a PNG, a JPEG or a WebP", "Pass one of those") }
+    .Photo(Photo { picture: move picture, mean: paint.Rgb { r: (v & 255).to_u8(), g: ((v >> 8) & 255).to_u8(), b: ((v >> 16) & 255).to_u8() }, file: move file, kind })
+}
+
+priv struct Preset { name: str, from: u32, to: u32 }
+
+priv const PRESETS: [Preset; 10] = [
+    Preset { name: "ocean", from: 0x2b5876, to: 0x4e9fd1 },
+    Preset { name: "sunset", from: 0xff7e5f, to: 0xfeb47b },
+    Preset { name: "candy", from: 0xd76d9b, to: 0x8f6ed5 },
+    Preset { name: "forest", from: 0x2f7d5b, to: 0xa8d58c },
+    Preset { name: "midnight", from: 0x1d2b4f, to: 0x5b3f8c },
+    Preset { name: "lavender", from: 0xa18cd1, to: 0xfbc2eb },
+    Preset { name: "mint", from: 0x6dd5b0, to: 0xc9f2c0 },
+    Preset { name: "ember", from: 0x8e2a3c, to: 0xf0854a },
+    Preset { name: "slate", from: 0x4b5563, to: 0x9ca3af },
+    Preset { name: "paper", from: 0xf3efe6, to: 0xe4ddcf },
+]
+
+pub fn page_names() -> str {
+    let names = [p.name.clone() for p in PRESETS]
+    std.text.join(names, ", ")
+}
+
+/// Reads `none`, a preset, `1e1e2e` or `ff7e5f-feb47b`. A `#` before a color is optional, because shells
+/// take it for a comment.
+pub fn parse_page(spec: str) -> Page fails { Failure } {
+    if spec == "none" || spec == "transparent" { return .Clear }
+    for p in PRESETS {
+        if p.name == spec { return .Blend(paint.rgb(p.from), paint.rgb(p.to)) }
+    }
+    let ends = spec.split("-")
+    if ends.len() <= 2 && parse_color(ends[0]) is .Some(a) {
+        if ends.len() == 1 { return .Flat(a) }
+        if parse_color(ends[1]) is .Some(b) { return .Blend(a, b) }
+    }
+    fail usage("`$spec` is not a background", "Use a color such as 1e1e2e, a gradient such as ff7e5f-feb47b, none for transparent, a .png, .jpg or .webp file, or one of: ${page_names()}")
+}
+
+/// `#rgb` or `#rrggbb`, with or without the `#`.
+fn parse_color(text: str) -> Option<paint.Rgb> {
+    let hex: str = if text.starts_with("#") { text[1..].clone() } else { text.clone() }
+    let d: [u8] = hex
+    if d.len() != 3 && d.len() != 6 { return .None }
+    let v: u32 = 0
+    for c in d {
+        let n = hex_digit(c) ?? { return .None }
+        v = (v << 4) | n
+        if d.len() == 3 { v = (v << 4) | n }
+    }
+    .Some(paint.rgb(v))
+}
+
+fn hex_digit(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u32()) }
+    if c >= 'a' && c <= 'f' { return .Some((c - 'a').to_u32() + 10) }
+    if c >= 'A' && c <= 'F' { return .Some((c - 'A').to_u32() + 10) }
+    .None
+}

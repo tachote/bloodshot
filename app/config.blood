@@ -1,0 +1,41 @@
+namespace bloodshot
+
+/// Options kept in a file, and where it is.
+pub struct Config { pub path: str, pub args: Vec<str> }
+
+/// Reads the user's options: `$BLOODSHOT_CONFIG`, or `bloodshot/config` in `$XDG_CONFIG_HOME` or `~/.config`.
+/// Each line is one option with its value, as on the command line but without quotes.
+fn read_config() -> Option<Config> needs { std.sys.Env, std.sys.Fs } fails { Failure } {
+    let chosen = std.sys.Env.var("BLOODSHOT_CONFIG") ?? ""
+    let home = std.sys.Env.var("HOME") ?? ""
+    let base = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    if base.is_empty() && !home.is_empty() { base = "$home/.config" }
+    let path = if !chosen.is_empty() { chosen.clone() } else { "$base/bloodshot/config" }
+    if chosen.is_empty() && base.is_empty() { return .None }
+    let text: str = std.sys.Fs.read_text(path) catch {
+        _ => {
+            if chosen.is_empty() { return .None }
+            fail bad_input("cannot read `$path`, which BLOODSHOT_CONFIG names", "Correct the variable, or pass --no-config")
+        }
+    }
+    let args = config_args(text) catch { NotAnOption { line } => fail usage("`$path` has a line that is not an option: `$line`", "Write one option per line, such as `--theme nord`, or pass --no-config") }
+    if args.len() == 0 { return .None }
+    .Some(Config { path, args: move args })
+}
+
+struct NotAnOption { line: str }
+
+/// The command-line arguments that `text` stands for, or the first line that is not an option.
+fn config_args(text: str) -> Vec<str> fails { NotAnOption } {
+    let out: Vec<str> = []
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if !line.starts_with("--") { fail NotAnOption { line: line.clone() } }
+        let words = line.split(" ")
+        out.push(words[0].clone())
+        let rest: str = line[words[0].len()..].trim().clone()
+        if !rest.is_empty() { out.push(move rest) }
+    }
+    move out
+}

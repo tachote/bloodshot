@@ -1,0 +1,204 @@
+namespace truetype
+
+/// The substitutions a font makes in running text, from the `calt` feature of `GSUB`.
+///
+/// Code fonts draw `->` or `!=` as one sign this way: each character still has its glyph and its cell,
+/// and one of them reaches over the others. Substitutions that change how many glyphs there are, as in
+/// proportional fonts, are left out.
+pub struct Ligatures {
+    /// Where the lookups are, in the order they apply.
+    priv lookups: Vec<u64>
+    /// Where the list that nested lookups count in is.
+    priv list: u64
+}
+
+/// Most lookups inside another lookup.
+priv const MAX_NESTING: u64 = 4
+
+/// What a run of glyphs is compared with.
+@derive(Copy)
+priv enum Match {
+    /// The glyphs themselves.
+    Glyph
+    /// Classes in the table at this place.
+    Class(u64)
+    /// Sets of glyphs, placed from here.
+    Coverage(u64)
+}
+
+/// The ligatures of `f`: none when it has no `calt`, or a damaged one.
+pub fn Font.ligatures(f: Font) -> Ligatures {
+    try { read_calt(f.data, table(f.data, f.start, b"GSUB")?.at)? } catch { _ => Ligatures { lookups: [], list: 0 } }
+}
+
+priv fn read_calt(d: [u8], gsub: u64) -> Ligatures fails { Error } {
+    let features = gsub + u16_at(d, gsub + 6)?
+    let list = gsub + u16_at(d, gsub + 8)?
+    let wanted: Vec<u64> = []
+    for i in 0..u16_at(d, features)? {
+        let record = features + 2 + i * 6
+        if u32_at(d, record)? != 0x63616c74 { continue }
+        let feature = features + u16_at(d, record + 4)?
+        for k in 0..u16_at(d, feature + 2)? {
+            let n = u16_at(d, feature + 4 + k * 2)?
+            if !wanted.contains(n) { wanted.push(n) }
+        }
+    }
+    wanted.sort()
+    let lookups: Vec<u64> = []
+    for n in wanted { lookups.push(lookup_place(d, list, n)?) }
+    Ligatures { lookups: move lookups, list }
+}
+
+priv fn lookup_place(d: [u8], list: u64, n: u64) -> u64 fails { Error } {
+    if n >= u16_at(d, list)? { fail Error.Truncated }
+    list + u16_at(d, list + 2 + n * 2)?
+}
+
+pub fn Ligatures.is_empty(l: Ligatures) -> bool { l.lookups.len() == 0 }
+
+/// Replaces the glyphs of a run of text in `f` by the ones it draws when they stand together.
+pub fn Ligatures.apply(l: Ligatures, f: Font, mut gids: Vec<u64>) {
+    for lookup in l.lookups {
+        let at: u64 = 0
+        while at < gids.len() {
+            let used: u64 = try { substitute(f.data, l.list, lookup, mut gids, at, 0)? } catch { _ => return }
+            at += std.num.max(used, 1)
+        }
+    }
+}
+
+/// Applies the first part of `lookup` that fits at `at`. Returns how many glyphs it fits, or 0.
+priv fn substitute(d: [u8], list: u64, lookup: u64, mut gids: Vec<u64>, at: u64, depth: u64) -> u64 fails { Error } {
+    let declared = u16_at(d, lookup)?
+    for i in 0..u16_at(d, lookup + 4)? {
+        let sub = lookup + u16_at(d, lookup + 6 + i * 2)?
+        let kind = declared
+        // An extension is a pointer to a table too far for 16 bits.
+        if kind == 7 {
+            kind = u16_at(d, sub + 2)?
+            sub += u32_at(d, sub + 4)?
+        }
+        let used = if kind == 1 {
+            single(d, sub, mut gids, at)?
+        } else if kind == 6 {
+            chained(d, list, sub, mut gids, at, depth)?
+        } else { 0 }
+        if used > 0 { return used }
+    }
+    0
+}
+
+priv fn single(d: [u8], sub: u64, mut gids: Vec<u64>, at: u64) -> u64 fails { Error } {
+    let index = coverage(d, sub + u16_at(d, sub + 2)?, gids[at])? ?? { return 0 }
+    if u16_at(d, sub)? == 1 {
+        gids[at] = (gids[at] + u16_at(d, sub + 4)?) & 0xFFFF
+    } else {
+        if index >= u16_at(d, sub + 4)? { return 0 }
+        gids[at] = u16_at(d, sub + 6 + index * 2)?
+    }
+    1
+}
+
+/// A substitution that depends on the glyphs around.
+priv fn chained(d: [u8], list: u64, sub: u64, mut gids: Vec<u64>, at: u64, depth: u64) -> u64 fails { Error } {
+    let format = u16_at(d, sub)?
+    if format == 3 {
+        let all: Match = .Coverage(sub)
+        return rule(d, list, sub + 2, true, (all, all, all), mut gids, at, depth)?
+    }
+    let index = coverage(d, sub + u16_at(d, sub + 2)?, gids[at])? ?? { return 0 }
+    let sets = sub + 4
+    let tests: (Match, Match, Match) = (.Glyph, .Glyph, .Glyph)
+    if format == 2 {
+        let input = sub + u16_at(d, sub + 6)?
+        tests = (.Class(sub + u16_at(d, sub + 4)?), .Class(input), .Class(sub + u16_at(d, sub + 8)?))
+        sets = sub + 10
+        index = class_of(d, input, gids[at])?
+    }
+    if index >= u16_at(d, sets)? { return 0 }
+    let offset = u16_at(d, sets + 2 + index * 2)?
+    if offset == 0 { return 0 }
+    let set = sub + offset
+    for i in 0..u16_at(d, set)? {
+        let used = rule(d, list, set + u16_at(d, set + 2 + i * 2)?, false, tests, mut gids, at, depth)?
+        if used > 0 { return used }
+    }
+    0
+}
+
+/// One rule: the glyphs before, the glyphs it replaces, the glyphs after, and what to do. Only when
+/// `whole` does it list the first glyph it replaces, which otherwise chose the rule.
+priv fn rule(d: [u8], list: u64, start: u64, whole: bool, tests: (Match, Match, Match), mut gids: Vec<u64>, at: u64, depth: u64) -> u64 fails { Error } {
+    let p = start
+    let before = u16_at(d, p)?
+    if before > at { return 0 }
+    // The nearest comes first.
+    for i in 0..before {
+        if !fits(d, tests.0, u16_at(d, p + 2 + i * 2)?, gids[at - 1 - i])? { return 0 }
+    }
+    p += 2 + before * 2
+    let input = u16_at(d, p)?
+    if input == 0 || at + input > gids.len() { return 0 }
+    let skip: u64 = if whole { 0 } else { 1 }
+    for i in skip..input {
+        if !fits(d, tests.1, u16_at(d, p + 2 + (i - skip) * 2)?, gids[at + i])? { return 0 }
+    }
+    p += 2 + (input - skip) * 2
+    let after = u16_at(d, p)?
+    if at + input + after > gids.len() { return 0 }
+    for i in 0..after {
+        if !fits(d, tests.2, u16_at(d, p + 2 + i * 2)?, gids[at + input + i])? { return 0 }
+    }
+    p += 2 + after * 2
+    if depth < MAX_NESTING {
+        for i in 0..u16_at(d, p)? {
+            let place = u16_at(d, p + 2 + i * 4)?
+            if place >= input { continue }
+            let _ = substitute(d, list, lookup_place(d, list, u16_at(d, p + 4 + i * 4)?)?, mut gids, at + place, depth + 1)?
+        }
+    }
+    input
+}
+
+priv fn fits(d: [u8], how: Match, value: u64, gid: u64) -> bool fails { Error } {
+    match how {
+        .Glyph => value == gid,
+        .Class(classes) => class_of(d, classes, gid)? == value,
+        .Coverage(base) => coverage(d, base + value, gid)? is .Some(_),
+    }
+}
+
+/// Where `gid` is in the coverage table at `at`.
+priv fn coverage(d: [u8], at: u64, gid: u64) -> Option<u64> fails { Error } {
+    let ranges = u16_at(d, at)? == 2
+    let lo: u64 = 0
+    let hi = u16_at(d, at + 2)?
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let entry = at + 4 + mid * if ranges { 6 } else { 2 }
+        let first = u16_at(d, entry)?
+        if gid < first {
+            hi = mid
+        } else if gid > (if ranges { u16_at(d, entry + 2)? } else { first }) {
+            lo = mid + 1
+        } else {
+            return .Some(if ranges { u16_at(d, entry + 4)? + (gid - first) } else { mid })
+        }
+    }
+    .None
+}
+
+/// The class of `gid` in the table at `at`: 0 when it is not there.
+priv fn class_of(d: [u8], at: u64, gid: u64) -> u64 fails { Error } {
+    if u16_at(d, at)? == 1 {
+        let first = u16_at(d, at + 2)?
+        if gid < first || gid - first >= u16_at(d, at + 4)? { return 0 }
+        return u16_at(d, at + 6 + (gid - first) * 2)?
+    }
+    for i in 0..u16_at(d, at + 2)? {
+        let range = at + 4 + i * 6
+        if gid >= u16_at(d, range)? && gid <= u16_at(d, range + 2)? { return u16_at(d, range + 4)? }
+    }
+    0
+}

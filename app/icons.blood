@@ -1,0 +1,158 @@
+namespace bloodshot
+
+/// A Nerd Font glyph and its color. `names` lists what it stands for, separated by spaces.
+pub struct Icon { pub glyph: u32, pub color: u32, pub names: str }
+
+/// Icons by lowercase file extension. The table comes from taker (MIT).
+priv const BY_EXTENSION: [Icon; 98] = [
+    Icon { glyph: 0xF07D3, color: 0x00add8, names: "go gohtml gotmpl" },
+    Icon { glyph: 0xE7A8, color: 0xde8027, names: "rs" },
+    Icon { glyph: 0xE6A9, color: 0xf7a41d, names: "zig" },
+    Icon { glyph: 0xE649, color: 0x005f87, names: "c h" },
+    Icon { glyph: 0xE646, color: 0x659ad2, names: "cpp cc cxx hpp hh hxx" },
+    Icon { glyph: 0xE711, color: 0x438eff, names: "m mm" },
+    Icon { glyph: 0xE755, color: 0xf05138, names: "swift" },
+    Icon { glyph: 0xE651, color: 0xba595e, names: "d" },
+    Icon { glyph: 0xE6AE, color: 0xffe953, names: "nim" },
+    Icon { glyph: 0xE6AC, color: 0x5d87bf, names: "v" },
+    Icon { glyph: 0xE637, color: 0xd0b076, names: "asm s" },
+    Icon { glyph: 0xE738, color: 0xb07019, names: "java jsp jar war" },
+    Icon { glyph: 0xE607, color: 0xa97bff, names: "kt kts" },
+    Icon { glyph: 0xE737, color: 0xdc322f, names: "scala sc" },
+    Icon { glyph: 0xE775, color: 0x4298b8, names: "groovy" },
+    Icon { glyph: 0xE660, color: 0x7f9ea8, names: "gradle" },
+    Icon { glyph: 0xE768, color: 0x91dc47, names: "clj cljs cljc edn" },
+    Icon { glyph: 0xE648, color: 0x9a4f96, names: "cs" },
+    Icon { glyph: 0xE77F, color: 0x518cff, names: "csproj vb aspx cshtml" },
+    Icon { glyph: 0xE6B1, color: 0x378bba, names: "fs fsx" },
+    Icon { glyph: 0xE777, color: 0x5e5086, names: "hs lhs" },
+    Icon { glyph: 0xE6B1, color: 0xec6813, names: "ml mli" },
+    Icon { glyph: 0xE62D, color: 0xa074c4, names: "ex exs" },
+    Icon { glyph: 0xE7B1, color: 0xd4356b, names: "erl hrl" },
+    Icon { glyph: 0xE606, color: 0x3d79d8, names: "py pyi pyw" },
+    Icon { glyph: 0xE678, color: 0xf37726, names: "ipynb" },
+    Icon { glyph: 0xE739, color: 0xcc342d, names: "rb erb" },
+    Icon { glyph: 0xE73D, color: 0x777bb4, names: "php" },
+    Icon { glyph: 0xE67E, color: 0x0298c3, names: "pl pm" },
+    Icon { glyph: 0xE620, color: 0x4e7ee8, names: "lua" },
+    Icon { glyph: 0xE68A, color: 0x276dc3, names: "r rmd" },
+    Icon { glyph: 0xE624, color: 0x9558b2, names: "jl" },
+    Icon { glyph: 0xE798, color: 0x0175c2, names: "dart" },
+    Icon { glyph: 0xE62B, color: 0x019833, names: "vim" },
+    Icon { glyph: 0xE74E, color: 0xf1be42, names: "js mjs cjs" },
+    Icon { glyph: 0xE625, color: 0x61dafb, names: "jsx tsx" },
+    Icon { glyph: 0xE628, color: 0x027acb, names: "ts mts cts" },
+    Icon { glyph: 0xE6A0, color: 0x41b883, names: "vue" },
+    Icon { glyph: 0xE697, color: 0xff3e00, names: "svelte" },
+    Icon { glyph: 0xE6B3, color: 0xff5d01, names: "astro" },
+    Icon { glyph: 0xE61B, color: 0x6f4e37, names: "coffee" },
+    Icon { glyph: 0xE736, color: 0xe34c26, names: "html htm xhtml" },
+    Icon { glyph: 0xE749, color: 0x1572b6, names: "css" },
+    Icon { glyph: 0xE74B, color: 0xcf649a, names: "scss sass" },
+    Icon { glyph: 0xE758, color: 0x5a7fc0, names: "less" },
+    Icon { glyph: 0xE759, color: 0xb3d107, names: "styl" },
+    Icon { glyph: 0xE6A2, color: 0x654ff0, names: "wasm wat" },
+    Icon { glyph: 0xE60F, color: 0xf0772b, names: "hbs handlebars mustache" },
+    Icon { glyph: 0xE686, color: 0xa86454, names: "pug jade" },
+    Icon { glyph: 0xE60E, color: 0xf0772b, names: "ejs" },
+    Icon { glyph: 0xE60E, color: 0x78a83b, names: "twig" },
+    Icon { glyph: 0xE60E, color: 0xb41a1a, names: "jinja j2" },
+    Icon { glyph: 0xE60E, color: 0x67b28f, names: "liquid" },
+    Icon { glyph: 0xE73F, color: 0xf05138, names: "blade" },
+    Icon { glyph: 0xE795, color: 0x4eaa25, names: "sh bash zsh ksh fish awk" },
+    Icon { glyph: 0xEBC7, color: 0x5391fe, names: "ps1 psm1 psd1" },
+    Icon { glyph: 0xE62A, color: 0xc1f12e, names: "bat cmd" },
+    Icon { glyph: 0xE69A, color: 0x7b42bc, names: "tf tfvars tfstate hcl" },
+    Icon { glyph: 0xF313, color: 0x5277c3, names: "nix" },
+    Icon { glyph: 0xE615, color: 0xffa61a, names: "pp" },
+    Icon { glyph: 0xE615, color: 0x8f9ba8, names: "service" },
+    Icon { glyph: 0xE60E, color: 0x4eaad8, names: "http https rest har pcap" },
+    Icon { glyph: 0xE60E, color: 0xe8743b, names: "burp" },
+    Icon { glyph: 0xE75B, color: 0xffd000, names: "sql" },
+    Icon { glyph: 0xE76E, color: 0x336791, names: "psql pgsql" },
+    Icon { glyph: 0xE704, color: 0x4479a1, names: "mysql" },
+    Icon { glyph: 0xE64D, color: 0xd79921, names: "db sqlite sqlite3" },
+    Icon { glyph: 0xE662, color: 0xe10098, names: "graphql gql" },
+    Icon { glyph: 0xE656, color: 0x627eea, names: "sol" },
+    Icon { glyph: 0xE60E, color: 0x4285f4, names: "proto" },
+    Icon { glyph: 0xE64D, color: 0x5a67d8, names: "prisma" },
+    Icon { glyph: 0xE60B, color: 0xf1be42, names: "json jsonc json5" },
+    Icon { glyph: 0xE615, color: 0xcb171e, names: "yaml yml" },
+    Icon { glyph: 0xE6B2, color: 0x9c4221, names: "toml" },
+    Icon { glyph: 0xE690, color: 0x8f9ba8, names: "ini cfg conf properties" },
+    Icon { glyph: 0xE60A, color: 0xf14c4c, names: "env pem key pub asc gpg" },
+    Icon { glyph: 0xE60E, color: 0xe37e33, names: "xml xsl xsd plist" },
+    Icon { glyph: 0xE60D, color: 0xa074c4, names: "svg png jpg jpeg gif webp ico bmp" },
+    Icon { glyph: 0xE672, color: 0xe5c07b, names: "lock" },
+    Icon { glyph: 0xE73E, color: 0x519aba, names: "md markdown mdx" },
+    Icon { glyph: 0xE612, color: 0x519aba, names: "rst adoc" },
+    Icon { glyph: 0xE69B, color: 0x3d6117, names: "tex bib" },
+    Icon { glyph: 0xE612, color: 0xb0b0b0, names: "txt text" },
+    Icon { glyph: 0xF4ED, color: 0xa0a0a0, names: "log" },
+    Icon { glyph: 0xE64A, color: 0x4eaa25, names: "csv tsv" },
+    Icon { glyph: 0xE67D, color: 0xe5252a, names: "pdf" },
+    Icon { glyph: 0xE6A5, color: 0x2b5797, names: "doc docx" },
+    Icon { glyph: 0xE6A6, color: 0x1f6f43, names: "xls xlsx" },
+    Icon { glyph: 0xE65D, color: 0xf14c28, names: "patch diff" },
+    Icon { glyph: 0xE672, color: 0xf14c4c, names: "crt cer der p12 pfx jks kdbx" },
+    Icon { glyph: 0xE6AA, color: 0xb07019, names: "zip tar gz tgz bz2 xz zst 7z rar" },
+    Icon { glyph: 0xE70E, color: 0x3ddc84, names: "apk" },
+    Icon { glyph: 0xE62A, color: 0x00a4ef, names: "exe dll" },
+    Icon { glyph: 0xE712, color: 0xcccccc, names: "so" },
+    Icon { glyph: 0xE711, color: 0xcccccc, names: "dylib" },
+    Icon { glyph: 0xE602, color: 0xe37e33, names: "mp4 mov mkv avi" },
+    Icon { glyph: 0xE638, color: 0xe37e33, names: "mp3 wav flac ogg" },
+    Icon { glyph: 0xE659, color: 0xcccccc, names: "ttf otf woff woff2" },
+]
+
+/// Icons by whole lowercase file name.
+priv const BY_NAME: [Icon; 29] = [
+    Icon { glyph: 0xEA85, color: 0x4eaa25, names: "terminal" },
+    Icon { glyph: 0xE650, color: 0x2496ed, names: "dockerfile containerfile docker-compose.yml docker-compose.yaml compose.yml compose.yaml .dockerignore" },
+    Icon { glyph: 0xF0AD, color: 0x6d8086, names: "makefile gnumakefile cmakelists.txt justfile" },
+    Icon { glyph: 0xE739, color: 0xcc342d, names: "rakefile gemfile" },
+    Icon { glyph: 0xE66E, color: 0xd33833, names: "jenkinsfile" },
+    Icon { glyph: 0xE615, color: 0x1463ff, names: "vagrantfile" },
+    Icon { glyph: 0xE615, color: 0x79589f, names: "procfile" },
+    Icon { glyph: 0xF07D3, color: 0x00add8, names: "go.mod go.sum" },
+    Icon { glyph: 0xE71E, color: 0xcb3437, names: "package.json package-lock.json .npmignore .npmrc" },
+    Icon { glyph: 0xE71E, color: 0x2c8ebb, names: "yarn.lock" },
+    Icon { glyph: 0xE71E, color: 0xf69b35, names: "pnpm-lock.yaml" },
+    Icon { glyph: 0xE7A8, color: 0xde8027, names: "cargo.toml cargo.lock" },
+    Icon { glyph: 0xE606, color: 0x3d79d8, names: "pyproject.toml requirements.txt pipfile poetry.lock" },
+    Icon { glyph: 0xE73D, color: 0x777bb4, names: "composer.json composer.lock" },
+    Icon { glyph: 0xE660, color: 0x7f9ea8, names: "build.gradle build.gradle.kts" },
+    Icon { glyph: 0xE738, color: 0xc71a36, names: "pom.xml" },
+    Icon { glyph: 0xE668, color: 0xf14c28, names: ".gitignore" },
+    Icon { glyph: 0xE65D, color: 0xf14c28, names: ".gitattributes .gitmodules" },
+    Icon { glyph: 0xE690, color: 0x8f9ba8, names: ".editorconfig" },
+    Icon { glyph: 0xE615, color: 0xf5da55, names: ".babelrc" },
+    Icon { glyph: 0xE615, color: 0x4b32c3, names: ".eslintrc" },
+    Icon { glyph: 0xE615, color: 0x56b3b4, names: ".prettierrc" },
+    Icon { glyph: 0xE795, color: 0x4eaa25, names: ".bashrc .zshrc .profile" },
+    Icon { glyph: 0xE62B, color: 0x019833, names: ".vimrc" },
+    Icon { glyph: 0xE72B, color: 0xd22c2c, names: ".htaccess" },
+    Icon { glyph: 0xE690, color: 0x009f63, names: "nginx.conf" },
+    Icon { glyph: 0xE60A, color: 0xf14c4c, names: ".env .netrc .pgpass id_rsa id_ed25519 authorized_keys known_hosts" },
+    Icon { glyph: 0xE672, color: 0xf14c4c, names: "credentials shadow passwd" },
+    Icon { glyph: 0xE612, color: 0x519aba, names: "license" },
+]
+
+priv const FALLBACK: Icon = Icon { glyph: 0xF15B, color: 0x898989, names: "" }
+
+/// The icon for a title, which may be a path.
+pub fn icon_for(title: str) -> Icon {
+    let parts = title.ascii_lower_str().replace("\\", "/").split("/")
+    let base = parts[parts.len() - 1].clone()
+    let name: str = if base.starts_with("dockerfile") { "dockerfile" } else if base.starts_with(".env") { ".env" } else { base.clone() }
+    for icon in BY_NAME {
+        if icon.names.split(" ").contains(name) { return icon.clone() }
+    }
+    let dots = base.split(".")
+    if dots.len() > 1 && !dots[0].is_empty() {
+        for icon in BY_EXTENSION {
+            if icon.names.split(" ").contains(dots[dots.len() - 1]) { return icon.clone() }
+        }
+    }
+    FALLBACK.clone()
+}

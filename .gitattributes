@@ -1,0 +1,5 @@
+* text=auto eol=lf
+*.png binary
+*.ttf binary
+pkg/jetbrains_mono/data.blood linguist-generated
+app/icon_font_data.blood linguist-generated

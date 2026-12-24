@@ -1,0 +1,290 @@
+namespace bloodshot
+
+/// Every color a capture uses.
+pub struct Theme {
+    pub name: str
+    pub label: str
+    pub text: paint.Rgb
+    pub keyword: paint.Rgb
+    pub string: paint.Rgb
+    pub comment: paint.Rgb
+    pub number: paint.Rgb
+    pub type_name: paint.Rgb
+    pub function: paint.Rgb
+    pub property: paint.Rgb
+    pub variable: paint.Rgb
+    pub constant: paint.Rgb
+    pub operator: paint.Rgb
+    pub punctuation: paint.Rgb
+    pub added: paint.Rgb
+    pub deleted: paint.Rgb
+    pub info: paint.Rgb
+    pub background: paint.Rgb
+    pub canvas: paint.Rgb
+    pub tab_bar: paint.Rgb
+    pub tab: paint.Rgb
+    pub border: paint.Rgb
+    pub accent: paint.Rgb
+    pub title: paint.Rgb
+    pub line_number: paint.Rgb
+    pub gutter_rule: paint.Rgb
+    pub gap: paint.Rgb
+    pub mark_fill: paint.Rgb
+    pub mark: paint.Rgb
+    /// The tones in bold and in italics, one [[tone_bit]] each.
+    pub bold: u32 = 0
+    pub italic: u32 = 0
+}
+
+/// The bit that stands for `tone` in a set of tones.
+fn tone_bit(tone: syntax.Tone) -> u32 {
+    let n: u32 = match tone {
+        .Plain | .Space => 0,
+        .Keyword => 1,
+        .StringLit => 2,
+        .Comment => 3,
+        .Number => 4,
+        .Type => 5,
+        .Function => 6,
+        .Property => 7,
+        .Parameter | .Variable => 8,
+        .Constant => 9,
+        .Operator => 10,
+        .Punctuation => 11,
+        .Addition => 12,
+        .Deletion => 13,
+        .Info => 14,
+    }
+    1u32 << n
+}
+
+/// The color `tone` is drawn in.
+pub fn Theme.ink(t: Theme, tone: syntax.Tone) -> paint.Rgb {
+    match tone {
+        .Plain | .Space => t.text,
+        .Keyword => t.keyword,
+        .StringLit => t.string,
+        .Comment => t.comment,
+        .Number => t.number,
+        .Type => t.type_name,
+        .Function => t.function,
+        .Property => t.property,
+        .Parameter | .Variable => t.variable,
+        .Constant => t.constant,
+        .Operator => t.operator,
+        .Punctuation => t.punctuation,
+        .Addition => t.added,
+        .Deletion => t.deleted,
+        .Info => t.info,
+    }
+}
+
+pub const DEFAULT_THEME: str = "vscode-dark"
+
+/// The theme called `name`, or `.None`.
+pub fn theme_named(name: str) -> Option<Theme> {
+    for t in themes() {
+        if t.name == name { return .Some(t.clone()) }
+    }
+    .None
+}
+
+/// A theme by its background, text, comment, keyword, string, number, type, function, property, variable,
+/// constant, operator, punctuation and accent.
+priv struct Palette { name: str, label: str, inks: [u32; 14] }
+
+priv const PALETTES: [Palette; 12] = [
+    Palette { name: "vscode-light", label: "VS Code Light+", inks: [0xffffff, 0x1f1f1f, 0x008000, 0x0000ff, 0xa31515, 0x098658, 0x267f99, 0x795e26, 0x001080, 0x001080, 0x0070c1, 0x1f1f1f, 0x1f1f1f, 0x005fb8] },
+    Palette { name: "catppuccin-latte", label: "Catppuccin Latte", inks: [0xeff1f5, 0x4c4f69, 0x8c8fa1, 0x8839ef, 0x40a02b, 0xfe640b, 0xdf8e1d, 0x1e66f5, 0x1e66f5, 0x4c4f69, 0xfe640b, 0x04a5e5, 0x7c7f93, 0x8839ef] },
+    Palette { name: "tokyo-night", label: "Tokyo Night", inks: [0x1a1b26, 0xc0caf5, 0x565f89, 0xbb9af7, 0x9ece6a, 0xff9e64, 0x2ac3de, 0x7aa2f7, 0x73daca, 0xc0caf5, 0xff9e64, 0x89ddff, 0x89ddff, 0x7aa2f7] },
+    Palette { name: "night-owl", label: "Night Owl", inks: [0x011627, 0xd6deeb, 0x637777, 0xc792ea, 0xecc48d, 0xf78c6c, 0xffcb8b, 0x82aaff, 0xbaebe2, 0xd6deeb, 0x82aaff, 0xc792ea, 0xd6deeb, 0x82aaff] },
+    Palette { name: "ayu-dark", label: "Ayu Dark", inks: [0x0b0e14, 0xbfbdb6, 0x5a6673, 0xff8f40, 0xaad94c, 0xd2a6ff, 0x59c2ff, 0xffb454, 0xf07178, 0xbfbdb6, 0xd2a6ff, 0xf29668, 0xbfbdb6, 0xe6b450] },
+    Palette { name: "synthwave-84", label: "SynthWave '84", inks: [0x262335, 0xffffff, 0x848bbd, 0xfede5d, 0xff8b39, 0xf97e72, 0xfe4450, 0x36f9f6, 0xff7edb, 0xff7edb, 0xf97e72, 0xfede5d, 0xffffff, 0xff7edb] },
+    Palette { name: "everforest", label: "Everforest Dark", inks: [0x2d353b, 0xd3c6aa, 0x859289, 0xe67e80, 0xa7c080, 0xd699b6, 0xdbbc7f, 0xa7c080, 0x83c092, 0xd3c6aa, 0xd699b6, 0xe69875, 0x9da9a0, 0xa7c080] },
+    Palette { name: "kanagawa", label: "Kanagawa", inks: [0x1f1f28, 0xdcd7ba, 0x727169, 0x957fb8, 0x98bb6c, 0xd27e99, 0x7aa89f, 0x7e9cd8, 0xe6c384, 0xdcd7ba, 0xffa066, 0xc0a36e, 0x9cabca, 0x7e9cd8] },
+    Palette { name: "material-palenight", label: "Material Palenight", inks: [0x292d3e, 0xa6accd, 0x676e95, 0xc792ea, 0xc3e88d, 0xf78c6c, 0xffcb6b, 0x82aaff, 0xf07178, 0xa6accd, 0xf78c6c, 0x89ddff, 0x89ddff, 0xc792ea] },
+    Palette { name: "solarized-light", label: "Solarized Light", inks: [0xfdf6e3, 0x586e75, 0x93a1a1, 0x859900, 0x2aa198, 0xd33682, 0xb58900, 0x268bd2, 0x268bd2, 0x586e75, 0xcb4b16, 0x859900, 0x657b83, 0x268bd2] },
+    Palette { name: "one-light", label: "One Light", inks: [0xfafafa, 0x383a42, 0xa0a1a7, 0xa626a4, 0x50a14f, 0x986801, 0xc18401, 0x4078f2, 0xe45649, 0x383a42, 0x986801, 0x0184bc, 0x383a42, 0x526fff] },
+    Palette { name: "rose-pine-dawn", label: "Rosé Pine Dawn", inks: [0xfaf4ed, 0x575279, 0x9893a5, 0x286983, 0xea9d34, 0xea9d34, 0x56949f, 0xd7827e, 0xd7827e, 0x575279, 0x286983, 0x797593, 0x797593, 0x907aa9] },
+]
+
+priv fn Palette.theme(p: Palette) -> Theme {
+    let c = [paint.rgb(v) for v in p.inks]
+    Theme {
+        label: p.label.clone(), comment: c[2], keyword: c[3], string: c[4], number: c[5], type_name: c[6], function: c[7],
+        property: c[8], variable: c[9], constant: c[10], operator: c[11], punctuation: c[12], accent: c[13], info: c[7],
+        ..derived(p.name, c[0], c[1])
+    }
+}
+
+/// A theme with only a background and a text color, and everything around the code worked out from them.
+fn derived(name: str, back: paint.Rgb, text: paint.Rgb) -> Theme {
+    let light = paint.luminance(back) > 0.4
+    let dim = paint.mix(back, text, 0.45)
+    let rule = paint.mix(back, text, 0.16)
+    let bar = paint.mix(back, paint.BLACK, if light { 0.04 } else { 0.18 })
+    Theme {
+        name: name.clone(), label: name.clone(), text, keyword: text, string: text, comment: dim, number: text, type_name: text, function: text,
+        property: text, variable: text, constant: text, operator: text, punctuation: text,
+        added: paint.rgb(if light { 0x1a7f37 } else { 0x56d364 }), deleted: paint.rgb(if light { 0xcf222e } else { 0xff7b72 }), info: text,
+        background: back, canvas: paint.mix(back, paint.BLACK, if light { 0.08 } else { 0.45 }), tab_bar: bar, tab: back, border: rule,
+        accent: text, title: text, line_number: dim, gutter_rule: rule, gap: bar,
+        mark_fill: paint.rgb(if light { 0xffebe9 } else { 0x3d1515 }), mark: paint.rgb(if light { 0xcf222e } else { 0xf14c4c }),
+    }
+}
+
+pub fn themes() -> Vec<Theme> {
+    let out = classic_themes()
+    for p in PALETTES { out.push(p.theme()) }
+    for i in 0..out.len() {
+        for name in ITALIC_COMMENTS {
+            if name == out[i].name { out[i].italic = tone_bit(.Comment) }
+        }
+        if out[i].name == "night-owl" { out[i].italic = tone_bit(.Comment) | tone_bit(.Keyword) }
+        if out[i].name == "solarized-light" { out[i].bold = tone_bit(.Keyword) }
+    }
+    move out
+}
+
+/// The themes whose authors write comments in italics.
+priv const ITALIC_COMMENTS: [str; 13] = [
+    "catppuccin-mocha", "one-dark", "rose-pine", "catppuccin-latte", "tokyo-night", "ayu-dark", "synthwave-84", "everforest", "kanagawa",
+    "material-palenight", "solarized-light", "one-light", "rose-pine-dawn",
+]
+
+priv fn classic_themes() -> Vec<Theme> {
+    [
+        Theme {
+            name: "vscode-dark", label: "VS Code Dark+",
+            text: paint.rgb(0xd4d4d4), keyword: paint.rgb(0x569cd6), string: paint.rgb(0xce9178),
+            comment: paint.rgb(0x6a9955), number: paint.rgb(0xb5cea8), type_name: paint.rgb(0x4ec9b0),
+            function: paint.rgb(0xdcdcaa), property: paint.rgb(0x9cdcfe), variable: paint.rgb(0x9cdcfe),
+            constant: paint.rgb(0x4fc1ff), operator: paint.rgb(0xd4d4d4), punctuation: paint.rgb(0xd4d4d4),
+            added: paint.rgb(0x89d185), deleted: paint.rgb(0xf48771), info: paint.rgb(0x4ec9b0),
+            background: paint.rgb(0x1e1e1e), canvas: paint.rgb(0x111111), tab_bar: paint.rgb(0x252526),
+            tab: paint.rgb(0x1e1e1e), border: paint.rgb(0x3c3c3c), accent: paint.rgb(0x0078d4),
+            title: paint.rgb(0xcccccc), line_number: paint.rgb(0x858585), gutter_rule: paint.rgb(0x3c3c3c),
+            gap: paint.rgb(0x252526), mark_fill: paint.rgb(0x3d1515), mark: paint.rgb(0xf14c4c),
+        },
+        Theme {
+            name: "dracula", label: "Dracula",
+            text: paint.rgb(0xf8f8f2), keyword: paint.rgb(0xff79c6), string: paint.rgb(0xf1fa8c),
+            comment: paint.rgb(0x6272a4), number: paint.rgb(0xbd93f9), type_name: paint.rgb(0x50fa7b),
+            function: paint.rgb(0x50fa7b), property: paint.rgb(0x50fa7b), variable: paint.rgb(0x8be9fd),
+            constant: paint.rgb(0xff79c6), operator: paint.rgb(0xff79c6), punctuation: paint.rgb(0xf8f8f2),
+            added: paint.rgb(0x50fa7b), deleted: paint.rgb(0xff5555), info: paint.rgb(0xf8f8f2),
+            background: paint.rgb(0x282a36), canvas: paint.rgb(0x16171e), tab_bar: paint.rgb(0x21222c),
+            tab: paint.rgb(0x282a36), border: paint.rgb(0x44475a), accent: paint.rgb(0xbd93f9),
+            title: paint.rgb(0xf8f8f2), line_number: paint.rgb(0x6272a4), gutter_rule: paint.rgb(0x44475a),
+            gap: paint.rgb(0x21222c), mark_fill: paint.rgb(0x3d1515), mark: paint.rgb(0xf14c4c),
+        },
+        Theme {
+            name: "nord", label: "Nord",
+            text: paint.rgb(0xd8dee9), keyword: paint.rgb(0x81a1c1), string: paint.rgb(0xa3be8c),
+            comment: paint.rgb(0x616e87), number: paint.rgb(0xb48ead), type_name: paint.rgb(0x8fbcbb),
+            function: paint.rgb(0x88c0d0), property: paint.rgb(0x8fbcbb), variable: paint.rgb(0xd8dee9),
+            constant: paint.rgb(0x81a1c1), operator: paint.rgb(0x81a1c1), punctuation: paint.rgb(0xeceff4),
+            added: paint.rgb(0xa3be8c), deleted: paint.rgb(0xbf616a), info: paint.rgb(0x88c0d0),
+            background: paint.rgb(0x2e3440), canvas: paint.rgb(0x191d23), tab_bar: paint.rgb(0x242933),
+            tab: paint.rgb(0x2e3440), border: paint.rgb(0x3b4252), accent: paint.rgb(0x88c0d0),
+            title: paint.rgb(0xeceff4), line_number: paint.rgb(0x4c566a), gutter_rule: paint.rgb(0x3b4252),
+            gap: paint.rgb(0x242933), mark_fill: paint.rgb(0x3d1515), mark: paint.rgb(0xf14c4c),
+        },
+        Theme {
+            name: "catppuccin-mocha", label: "Catppuccin Mocha",
+            text: paint.rgb(0xcdd6f4), keyword: paint.rgb(0xcba6f7), string: paint.rgb(0xa6e3a1),
+            comment: paint.rgb(0x6c7086), number: paint.rgb(0xfab387), type_name: paint.rgb(0xf9e2af),
+            function: paint.rgb(0x89b4fa), property: paint.rgb(0x89b4fa), variable: paint.rgb(0xf5e0dc),
+            constant: paint.rgb(0xfab387), operator: paint.rgb(0x89dceb), punctuation: paint.rgb(0xcdd6f4),
+            added: paint.rgb(0xa6e3a1), deleted: paint.rgb(0xf38ba8), info: paint.rgb(0xfab387),
+            background: paint.rgb(0x1e1e2e), canvas: paint.rgb(0x111119), tab_bar: paint.rgb(0x181825),
+            tab: paint.rgb(0x1e1e2e), border: paint.rgb(0x313244), accent: paint.rgb(0xcba6f7),
+            title: paint.rgb(0xcdd6f4), line_number: paint.rgb(0x6c7086), gutter_rule: paint.rgb(0x313244),
+            gap: paint.rgb(0x181825), mark_fill: paint.rgb(0x3d1515), mark: paint.rgb(0xf14c4c),
+        },
+        Theme {
+            name: "github-dark", label: "GitHub Dark",
+            text: paint.rgb(0xe6edf3), keyword: paint.rgb(0xff7b72), string: paint.rgb(0xa5d6ff),
+            comment: paint.rgb(0x8b949e), number: paint.rgb(0xa5d6ff), type_name: paint.rgb(0xf0883e),
+            function: paint.rgb(0xd2a8ff), property: paint.rgb(0xe6edf3), variable: paint.rgb(0x79c0ff),
+            constant: paint.rgb(0x79c0ff), operator: paint.rgb(0xff7b72), punctuation: paint.rgb(0xe6edf3),
+            added: paint.rgb(0x56d364), deleted: paint.rgb(0xffa198), info: paint.rgb(0x79c0ff),
+            background: paint.rgb(0x0d1117), canvas: paint.rgb(0x07090d), tab_bar: paint.rgb(0x161b22),
+            tab: paint.rgb(0x0d1117), border: paint.rgb(0x30363d), accent: paint.rgb(0xf78166),
+            title: paint.rgb(0xc9d1d9), line_number: paint.rgb(0x6e7681), gutter_rule: paint.rgb(0x30363d),
+            gap: paint.rgb(0x161b22), mark_fill: paint.rgb(0x3d1515), mark: paint.rgb(0xf14c4c),
+        },
+        Theme {
+            name: "github-light", label: "GitHub Light",
+            text: paint.rgb(0x1f2328), keyword: paint.rgb(0xcf222e), string: paint.rgb(0x0a3069),
+            comment: paint.rgb(0x57606a), number: paint.rgb(0x0550ae), type_name: paint.rgb(0x1f2328),
+            function: paint.rgb(0x6639ba), property: paint.rgb(0x1f2328), variable: paint.rgb(0x953800),
+            constant: paint.rgb(0xcf222e), operator: paint.rgb(0x0550ae), punctuation: paint.rgb(0x1f2328),
+            added: paint.rgb(0x116329), deleted: paint.rgb(0x82071e), info: paint.rgb(0x1f2328),
+            background: paint.rgb(0xffffff), canvas: paint.rgb(0xeaecf0), tab_bar: paint.rgb(0xf6f8fa),
+            tab: paint.rgb(0xffffff), border: paint.rgb(0xd0d7de), accent: paint.rgb(0x0969da),
+            title: paint.rgb(0x1f2328), line_number: paint.rgb(0x6e7781), gutter_rule: paint.rgb(0xd8dee4),
+            gap: paint.rgb(0xf6f8fa), mark_fill: paint.rgb(0xffebe9), mark: paint.rgb(0xcf222e),
+        },
+        Theme {
+            name: "gruvbox", label: "Gruvbox",
+            text: paint.rgb(0xebdbb2), keyword: paint.rgb(0xfe8019), string: paint.rgb(0xb8bb26),
+            comment: paint.rgb(0x928374), number: paint.rgb(0xd3869b), type_name: paint.rgb(0xebdbb2),
+            function: paint.rgb(0xfabd2f), property: paint.rgb(0xb8bb26), variable: paint.rgb(0xebdbb2),
+            constant: paint.rgb(0xfe8019), operator: paint.rgb(0xfe8019), punctuation: paint.rgb(0xebdbb2),
+            added: paint.rgb(0x282828), deleted: paint.rgb(0x282828), info: paint.rgb(0xb8bb26),
+            background: paint.rgb(0x282828), canvas: paint.rgb(0x161616), tab_bar: paint.rgb(0x1d2021),
+            tab: paint.rgb(0x282828), border: paint.rgb(0x3c3836), accent: paint.rgb(0xd79921),
+            title: paint.rgb(0xebdbb2), line_number: paint.rgb(0x928374), gutter_rule: paint.rgb(0x3c3836),
+            gap: paint.rgb(0x1d2021), mark_fill: paint.rgb(0x3d1515), mark: paint.rgb(0xf14c4c),
+        },
+        Theme {
+            name: "one-dark", label: "One Dark",
+            text: paint.rgb(0xabb2bf), keyword: paint.rgb(0xc678dd), string: paint.rgb(0x98c379),
+            comment: paint.rgb(0x7f848e), number: paint.rgb(0xd19a66), type_name: paint.rgb(0xe5c07b),
+            function: paint.rgb(0x61afef), property: paint.rgb(0xe06c75), variable: paint.rgb(0xe06c75),
+            constant: paint.rgb(0xe5c07b), operator: paint.rgb(0x56b6c2), punctuation: paint.rgb(0xabb2bf),
+            added: paint.rgb(0x98c379), deleted: paint.rgb(0xe06c75), info: paint.rgb(0xabb2bf),
+            background: paint.rgb(0x282c34), canvas: paint.rgb(0x16181d), tab_bar: paint.rgb(0x21252b),
+            tab: paint.rgb(0x282c34), border: paint.rgb(0x3e4451), accent: paint.rgb(0x61afef),
+            title: paint.rgb(0xabb2bf), line_number: paint.rgb(0x5c6370), gutter_rule: paint.rgb(0x3e4451),
+            gap: paint.rgb(0x21252b), mark_fill: paint.rgb(0x3d1515), mark: paint.rgb(0xf14c4c),
+        },
+        Theme {
+            name: "monokai", label: "Monokai",
+            text: paint.rgb(0xf8f8f2), keyword: paint.rgb(0x66d9ef), string: paint.rgb(0xe6db74),
+            comment: paint.rgb(0x75715e), number: paint.rgb(0xae81ff), type_name: paint.rgb(0xa6e22e),
+            function: paint.rgb(0xa6e22e), property: paint.rgb(0xa6e22e), variable: paint.rgb(0xf8f8f2),
+            constant: paint.rgb(0x66d9ef), operator: paint.rgb(0xf92672), punctuation: paint.rgb(0xf8f8f2),
+            added: paint.rgb(0xa6e22e), deleted: paint.rgb(0xf92672), info: paint.rgb(0x75715e),
+            background: paint.rgb(0x272822), canvas: paint.rgb(0x151613), tab_bar: paint.rgb(0x1e1f1c),
+            tab: paint.rgb(0x272822), border: paint.rgb(0x3e3d32), accent: paint.rgb(0xf92672),
+            title: paint.rgb(0xf8f8f2), line_number: paint.rgb(0x75715e), gutter_rule: paint.rgb(0x3e3d32),
+            gap: paint.rgb(0x1e1f1c), mark_fill: paint.rgb(0x3d1515), mark: paint.rgb(0xf14c4c),
+        },
+        Theme {
+            name: "solarized-dark", label: "Solarized Dark",
+            text: paint.rgb(0x93a1a1), keyword: paint.rgb(0x719e07), string: paint.rgb(0x2aa198),
+            comment: paint.rgb(0x586e75), number: paint.rgb(0x2aa198), type_name: paint.rgb(0x268bd2),
+            function: paint.rgb(0x268bd2), property: paint.rgb(0x93a1a1), variable: paint.rgb(0x268bd2),
+            constant: paint.rgb(0xcb4b16), operator: paint.rgb(0x719e07), punctuation: paint.rgb(0x93a1a1),
+            added: paint.rgb(0x719e07), deleted: paint.rgb(0xdc322f), info: paint.rgb(0x268bd2),
+            background: paint.rgb(0x002b36), canvas: paint.rgb(0x00181e), tab_bar: paint.rgb(0x073642),
+            tab: paint.rgb(0x002b36), border: paint.rgb(0x094e5b), accent: paint.rgb(0x268bd2),
+            title: paint.rgb(0x839496), line_number: paint.rgb(0x586e75), gutter_rule: paint.rgb(0x094e5b),
+            gap: paint.rgb(0x073642), mark_fill: paint.rgb(0x3d1515), mark: paint.rgb(0xf14c4c),
+        },
+        Theme {
+            name: "rose-pine", label: "Rosé Pine",
+            text: paint.rgb(0xe0def4), keyword: paint.rgb(0x31748f), string: paint.rgb(0xf6c177),
+            comment: paint.rgb(0x6e6a86), number: paint.rgb(0xf6c177), type_name: paint.rgb(0x9ccfd8),
+            function: paint.rgb(0xebbcba), property: paint.rgb(0xebbcba), variable: paint.rgb(0xebbcba),
+            constant: paint.rgb(0x31748f), operator: paint.rgb(0x908caa), punctuation: paint.rgb(0x908caa),
+            added: paint.rgb(0x9ccfd8), deleted: paint.rgb(0xeb6f92), info: paint.rgb(0xc4a7e7),
+            background: paint.rgb(0x191724), canvas: paint.rgb(0x0e0d14), tab_bar: paint.rgb(0x1f1d2e),
+            tab: paint.rgb(0x191724), border: paint.rgb(0x26233a), accent: paint.rgb(0xc4a7e7),
+            title: paint.rgb(0xe0def4), line_number: paint.rgb(0x6e6a86), gutter_rule: paint.rgb(0x26233a),
+            gap: paint.rgb(0x1f1d2e), mark_fill: paint.rgb(0x3d1515), mark: paint.rgb(0xf14c4c),
+        },
+    ]
+}

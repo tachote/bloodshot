@@ -1,0 +1,18 @@
+/// Draws code snippets as PNG or SVG.
+Package {
+    name: "bloodshot"
+    version: "0.1.0"
+    entry: "bloodshot.main"
+    caps: [.Fs, .Stdio, .Env, .Process]
+    deps: [
+        Dep { name: "codelex" }
+        Dep { name: "flatpng" }
+        Dep { name: "flatwebp" }
+        Dep { name: "jetbrains_mono" }
+        Dep { name: "paint" }
+        Dep { name: "truetype" }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "syntax", source: .Blood }
+    ]
+}

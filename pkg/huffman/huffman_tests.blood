@@ -1,0 +1,29 @@
+namespace huffman
+
+test "code lengths stay within the limit and fill the code space" {
+    // Fibonacci weights make the deepest tree there is.
+    let freq: Vec<u32> = [1, 1]
+    while freq.len() < 30 { freq.push(freq[freq.len() - 1] + freq[freq.len() - 2]) }
+    for limit in [7u64, 15] {
+        let space: u64 = 0
+        for l in lengths_of(freq, limit) {
+            assert l > 0 && l.to_u64() <= limit
+            space += 1u64 << (limit - l.to_u64())
+        }
+        assert space == 1u64 << limit
+    }
+}
+
+test "equal weights get the shortest balanced code" {
+    assert lengths_of([1u32, 1, 1, 1, 1], 15) == [3u8, 3, 2, 2, 2]
+    assert lengths_of([0u32, 7, 0], 15) == [0u8, 1, 0]
+}
+
+test "bits go in from the lowest" {
+    let w = BitWriter.after([7u8])
+    w.put(1, 1)
+    w.put(2, 2)
+    w.put(0x1ff, 9)
+    w.align()
+    assert w.out == [7u8, 0xfd, 0x0f]
+}

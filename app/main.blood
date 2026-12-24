@@ -1,0 +1,408 @@
+/// bloodshot: publication-ready screenshots of code, from the command line.
+namespace bloodshot
+
+const VERSION: str = "0.1.0"
+
+@derive(cli.Command)
+@cli.Command(
+    name: "bloodshot", version: "0.1.0", about: "Draw a code snippet as a PNG, a WebP or an SVG. With no arguments, list the code in this folder",
+    after_help: "Examples:\n  bloodshot auth.py -m cursor.execute -c 4 -o code.png\n  bloodshot auth.py -H 42:18-41 -L 'Hardcoded secret' -o code.png\n  git show HEAD:main.go | bloodshot - -t main.go -n 1-40 -T dracula\n  git diff | bloodshot - --window -b ocean --copy",
+)
+pub struct Options {
+    @cli.Command(positional: true, value_name: "FILE", help: "File to render, or - for standard input")
+    file: Option<str>
+    @cli.Command(section: "Lines and marks", short: "l", value_name: "NAME", last_wins: true, help: "Language (default: from the file name, the #! line or the text)")
+    lang: Option<str>
+    @cli.Command(section: "Lines and marks", short: "n", value_name: "SPEC", help: "Lines to include, such as 1,5,10-20")
+    lines: Option<str>
+    @cli.Command(section: "Lines and marks", value_name: "N", default: "1", help: "Number of the input's first line")
+    first_line: u64
+    @cli.Command(section: "Lines and marks", short: "H", value_name: "SPEC", help: "Regions to mark: 15, 10-20, or 15:20-45 for columns (repeatable)")
+    highlight: Vec<str>
+    @cli.Command(section: "Lines and marks", short: "m", value_name: "TEXT", help: "Mark every occurrence of TEXT (repeatable)")
+    mark: Vec<str>
+    @cli.Command(section: "Lines and marks", value_name: "REGEX", help: "Mark every match of REGEX (repeatable)")
+    mark_re: Vec<str>
+    @cli.Command(section: "Lines and marks", short: "c", value_name: "N", help: "Show only the marked lines and N lines around them")
+    context: Option<u64>
+    @cli.Command(section: "Lines and marks", help: "Fade the lines without a mark")
+    focus: bool
+    @cli.Command(section: "Lines and marks", value_name: "SPEC", help: "Lines to show as added, such as 3,8-10 (repeatable)")
+    added: Vec<str>
+    @cli.Command(section: "Lines and marks", value_name: "SPEC", help: "Lines to show as deleted (repeatable)")
+    deleted: Vec<str>
+    @cli.Command(section: "Lines and marks", value_name: "TEXT", help: "Hide every occurrence of TEXT (repeatable)")
+    redact: Vec<str>
+    @cli.Command(section: "Lines and marks", value_name: "REGEX", help: "Hide every match of REGEX (repeatable)")
+    redact_re: Vec<str>
+    @cli.Command(section: "Lines and marks", value_name: "N", default: "0", last_wins: true, help: "Leave the first N characters of each hidden match in sight")
+    redact_keep: u64
+    @cli.Command(section: "Look", short: "T", value_name: "NAME", default: "vscode-dark", last_wins: true, help: "Color theme (see --list-themes), or the .json file of a VS Code theme")
+    theme: str
+    @cli.Command(section: "Look", short: "b", value_name: "COLOR", last_wins: true, help: "Behind the window: a color (1e1e2e), a gradient (ff7e5f-feb47b, ocean, sunset, candy...), a .png, .jpg or .webp file, or none")
+    background: Option<str>
+    @cli.Command(section: "Look", value_name: "N", last_wins: true, help: "Space around the window (default 28, or 96 with --background)")
+    padding: Option<u64>
+    @cli.Command(section: "Look", value_name: "FONT", last_wins: true, help: "Installed font, or a .ttf, .otf or .ttc file (default: JetBrains Mono, built in)")
+    font: Option<str>
+    @cli.Command(section: "Look", negatable: true, help: "Join signs such as -> and != when the font does")
+    ligatures: bool
+    @cli.Command(section: "Look", help: "Draw regular letters where the theme asks for bold or italics")
+    no_styles: bool
+    @cli.Command(section: "Look", value_name: "N", default: "2", last_wins: true, help: "Size of the picture, 1 to 4: 2 suits high-density screens")
+    scale: u64
+    @cli.Command(section: "Look", negatable: true, help: "Add a title bar with traffic lights")
+    window: bool
+    @cli.Command(section: "Look", help: "Leave out the tab with the file name")
+    no_tab: bool
+    @cli.Command(section: "Look", help: "Leave out the line numbers")
+    no_line_numbers: bool
+    @cli.Command(section: "Look", help: "Leave out the drop shadow")
+    no_shadow: bool
+    @cli.Command(section: "Look", help: "Leave out the note on skipped lines and hidden regions")
+    no_footnote: bool
+    @cli.Command(section: "Look", short: "t", value_name: "TEXT", help: "Title on the tab (default: the file name)")
+    title: Option<str>
+    @cli.Command(section: "Look", short: "L", value_name: "TEXT", help: "Caption under the window")
+    label: Option<str>
+    @cli.Command(section: "Look", short: "w", negatable: true, help: "Wrap long lines at --wrap-width")
+    wrap: bool
+    @cli.Command(section: "Look", value_name: "N", last_wins: true, help: "Columns per row; implies --wrap (default 100, at least 20)")
+    wrap_width: Option<u64>
+    @cli.Command(section: "Output", short: "o", value_name: "PATH", help: "PNG, WebP or SVG to write, or - for a PNG on standard output (default: output.png)")
+    output: Option<str>
+    @cli.Command(section: "Output", short: "C", long: "copy", help: "Put the PNG on the clipboard, and write a file only with -o")
+    to_clipboard: bool
+    @cli.Command(section: "Output", help: "Check everything and report, without writing anything")
+    dry_run: bool
+    @cli.Command(section: "Output", help: "Answer in JSON, with every field, instead of TOON")
+    json: bool
+    @cli.Command(section: "Output", help: "Ignore the options kept in ~/.config/bloodshot/config")
+    no_config: bool
+    @cli.Command(section: "About", help: "List the themes and exit")
+    list_themes: bool
+    @cli.Command(section: "About", help: "List the languages and exit")
+    list_languages: bool
+    @cli.Command(section: "About", value_name: "SHELL", help: "Print the completions for bash, zsh or fish and exit")
+    completions: Option<str>
+    @cli.Command(section: "About", help: "Print this program's Agent Skill (SKILL.md) and exit")
+    print_skill: bool
+}
+
+@derive(std.Json)
+pub struct Report {
+    /// Empty when the picture only went to the clipboard.
+    output: str
+    written: bool
+    copied: bool
+    width: u64
+    height: u64
+    language: str
+    theme: str
+    lines_shown: u64
+    lines_total: u64
+    marks: u64
+    redactions: u64
+    warnings: Vec<str>
+    /// The file some options came from, or empty.
+    config: str
+}
+
+/// What a caller needs to go on. `--json` has the rest.
+priv fn Report.brief(r: Report, o: Options) -> Reply {
+    let out = Reply.new()
+    if !r.output.is_empty() { out.text("image", r.output) }
+    if o.dry_run { out.flag("written", false) }
+    if r.copied { out.flag("copied", true) }
+    out.text("size", "${r.width}x${r.height}")
+    out.text("lines", "${r.lines_shown} of ${r.lines_total}")
+    out.text("language", r.language)
+    if o.highlight.len() + o.mark.len() + o.mark_re.len() > 0 { out.number("marks", r.marks) }
+    if o.redact.len() + o.redact_re.len() > 0 { out.number("redactions", r.redactions) }
+    if !r.config.is_empty() { out.text("config", r.config) }
+    if r.warnings.len() > 0 { out.list("warnings", r.warnings.clone()) }
+    move out
+}
+
+priv fn read_input(o: Options) -> str needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let path = o.file ?? "-"
+    try {
+        if path != "-" { return std.sys.Fs.read_text(path)? }
+        let b = std.bytes.Bytes.new()
+        while std.sys.Stdio.read_in(mut b)? > 0 {}
+        b.to_str()?
+    } catch {
+        std.sys.IoError { .. } => fail bad_input("cannot read `$path`", "Pass the path of a text file, or - for standard input. `bloodshot` alone lists the code in this folder"),
+        std.Malformed { .. } => fail bad_input("`$path` is not UTF-8 text", "Convert it first: `iconv -f <encoding> -t utf-8 <file> | bloodshot - -t <name>`"),
+    }
+}
+
+priv fn language_of(o: Options, text: str) -> str fails { Failure } {
+    if o.lang is .Some(name) {
+        if codelex.resolve(name) is .Some(l) { return l.clone() }
+        fail usage("unknown language `$name`", "Valid languages: ${std.text.join(codelex.languages(), ", ")}")
+    }
+    if codelex.from_path(o.title ?? "") is .Some(l) { return l.clone() }
+    if codelex.from_path(o.file ?? "") is .Some(l) { return l.clone() }
+    let first = text.split("\n")[0].clone()
+    if first.starts_with("diff --git ") || (first.starts_with("--- ") && text.contains("\n+++ ")) { return "diff" }
+    codelex.from_shebang(first) ?? "text"
+}
+
+/// Everything between the flags and the file: reads nothing and writes nothing.
+pub fn capture(o: Options, text: str, move theme: Theme, move page: Page, fonts: Fonts) -> (Report, Drawing) fails { Failure } {
+    let warnings: Vec<str> = []
+    if text.trim().is_empty() { fail bad_input("there is no code in the input", "Pass a file that is not empty") }
+    if o.first_line == 0 { fail usage("--first-line counts from 1", "Use --first-line 1 or more") }
+    if o.scale == 0 || o.scale > 4 { fail usage("--scale goes from 1 to 4", "2 is the usual size, for high-density screens") }
+    if (o.padding ?? 0) > 1000 { fail usage("--padding goes from 0 to 1000", "Try 64") }
+    let source = Source.read(text, language_of(o, text)?, o.first_line)
+    let has_lines = "The input has lines ${o.first_line} to ${o.first_line + source.lines.len() - 1}"
+    let matching = "Text matches exactly, upper and lower case included, and within one line. For anything looser use"
+
+    let marks: Vec<Region> = []
+    for spec in o.highlight {
+        let found = parse_regions(spec, source)?
+        if found.len() == 0 { fail bad_input("--highlight $spec names nothing in the input", has_lines) }
+        marks.append_move(move found)
+    }
+    for needle in o.mark {
+        let found = find_text(needle, source, false)
+        if found.len() == 0 { fail bad_input("--mark `$needle` is not in the input", "$matching --mark-re \"<regex>\"") }
+        marks.append_move(move found)
+    }
+    for pattern in o.mark_re {
+        let found = find_pattern(pattern, source)?
+        if found.len() == 0 { fail bad_input("--mark-re `$pattern` matches nothing", "A pattern matches within one line, upper and lower case included") }
+        marks.append_move(move found)
+    }
+
+    if o.focus && marks.len() == 0 { fail usage("--focus needs a mark to keep in sight", "Add `-m \"<text>\"` or `-H <line>`") }
+    for spec in o.added { change_lines(mut source, "--added", spec, .Added, has_lines)? }
+    for spec in o.deleted { change_lines(mut source, "--deleted", spec, .Deleted, has_lines)? }
+
+    // A redaction that finds nothing would publish the secret, so it stops the run. The messages
+    // name the flag and its position, never the value.
+    let redactions: Vec<Region> = []
+    let title = o.title ?? file_title(o.file)
+    for i in 0..o.redact.len() {
+        let found = find_text(o.redact[i], source, true)
+        if found.len() == 0 { fail bad_input("--redact #${i + 1} is not in the input, so nothing was drawn", "$matching --redact-re \"<regex>\"") }
+        if title.contains(o.redact[i]) || (o.label ?? "").contains(o.redact[i]) {
+            fail bad_input("--redact #${i + 1} is also in the title or the caption", "Set --title and --label to texts without it")
+        }
+        redactions.append_move(move found)
+    }
+    for i in 0..o.redact_re.len() {
+        let found = find_pattern(o.redact_re[i], source)?
+        if found.len() == 0 { fail bad_input("--redact-re #${i + 1} matches nothing, so nothing was drawn", "A pattern matches within one line, upper and lower case included") }
+        redactions.append_move(move found)
+    }
+    if o.redact_keep > 0 {
+        for i in 0..redactions.len() {
+            if redactions[i].to - redactions[i].from <= o.redact_keep {
+                fail usage("--redact-keep ${o.redact_keep} would leave a whole match in sight", "Use a number smaller than the shortest match")
+            }
+            redactions[i].from += o.redact_keep
+        }
+    }
+
+    let ranges = if o.lines is .Some(spec) { parse_lines(spec)? } else { [] }
+    if o.context is .Some(_) && marks.len() == 0 {
+        fail usage("--context needs a mark to stand around", "Add `-m \"<text>\"` or `-H <line>`, or choose lines with `-n <from>-<to>`")
+    }
+    if o.context is .Some(_) && ranges.len() > 0 {
+        fail usage("--context and --lines both choose the lines", "Use only one of them")
+    }
+    let shown = select(source, ranges, marks, o.context)
+    if shown.len() == 0 { fail bad_input("--lines ${o.lines ?? ""} names no line of the input", has_lines) }
+
+    let shot = Shot {
+        title: clean(title).0,
+        caption: clean(o.label ?? "").0,
+        theme: move theme,
+        page: move page,
+        padding: o.padding,
+        scale: o.scale,
+        window: o.window,
+        tab: !o.no_tab,
+        numbers: !o.no_line_numbers,
+        shadow: !o.no_shadow,
+        focus: o.focus,
+        footnote: !o.no_footnote,
+        ligatures: o.ligatures,
+        wrap: if o.wrap_width is .Some(w) { .Some(w) } else if o.wrap { .Some(100) } else { .None },
+        marks: move marks,
+        redactions: move redactions,
+    }
+    let marked = shot.marks.len() > 0
+    let language = source.language.clone()
+    let lines_total = source.lines.len()
+    let drawing = arrange(move source, shown, move shot, fonts)?
+    if marked && drawing.marks.len() == 0 { warnings.push("every mark is outside the lines shown") }
+    warnings.append_move(drawing.warnings.clone())
+    let lines_shown: u64 = 0
+    for s in shown { if s is .Line(_) { lines_shown += 1 } }
+    let report = Report {
+        output: o.target(), written: false, copied: false, width: drawing.width, height: drawing.height,
+        language: move language, theme: o.theme.clone(), lines_shown, lines_total,
+        marks: drawing.marks.len(), redactions: drawing.redactions.len(), warnings: move warnings, config: "",
+    }
+    (move report, move drawing)
+}
+
+/// Marks the lines `spec` names as added or deleted.
+priv fn change_lines(mut source: Source, option: str, spec: str, change: Change, has_lines: str) fails { Failure } {
+    let found = false
+    for r in parse_lines(spec)? {
+        for i in 0..source.lines.len() {
+            let n = source.lines[i].number
+            if n >= r.0 && n <= r.1 {
+                source.lines[i].change = change
+                found = true
+            }
+        }
+    }
+    if !found { fail bad_input("$option $spec names no line of the input", has_lines) }
+}
+
+/// The file to write: none when the picture only goes to the clipboard.
+priv fn Options.target(o: Options) -> str {
+    if o.output is .Some(path) { return path.clone() }
+    if o.to_clipboard { "" } else { "output.png" }
+}
+
+priv fn file_title(file: Option<str>) -> str {
+    let path: str = (file ?? "-").clone()
+    if path == "-" { return "snippet" }
+    if std.path.file_name_view(path) is .Some(name) { return name.to_owned() }
+    move path
+}
+
+priv fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    try { std.path.resolve(a)? == std.path.resolve(b)? } catch { _ => false }
+}
+
+/// The bytes to print. They are a picture only for `-o -`.
+priv fn run(o: Options, config: str) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure } {
+    if o.print_skill { return std.bytes.of_str(skill()) }
+    if o.completions is .Some(name) { return std.bytes.of_str(completions(name)?) }
+    if o.list_themes {
+        let r = Reply.new()
+        r.table("themes", ["name", "label"], [[t.name.clone(), t.label.clone()] for t in themes()])
+        return std.bytes.of_str(r.show(o.json))
+    }
+    if o.list_languages {
+        let r = Reply.new()
+        r.list("languages", codelex.languages())
+        return std.bytes.of_str(r.show(o.json))
+    }
+    // Reading standard input unasked would leave a caller waiting for ever.
+    let file = o.file ?? { fail usage("no file to draw", "Add its path, or - to read standard input: `<command> | bloodshot - -t <name>`") }
+    let target = o.target()
+    let lower = target.ascii_lower_str()
+    let vector = lower.ends_with(".svg")
+    let webp = lower.ends_with(".webp")
+    if !target.is_empty() && target != "-" {
+        if !vector && !webp && !lower.ends_with(".png") { fail usage("`$target` is not a .png, a .webp or a .svg", "Pass a path that ends in one of them, such as `-o code.png`") }
+        if same_file(file, target) { fail usage("--output would overwrite the input", "Pass another path, such as `-o code.png`") }
+    }
+    let theme = if theme_named(o.theme) is .Some(t) { move t } else { read_theme(o.theme)? }
+    let text = read_input(o)?
+    if o.no_styles {
+        theme.bold = 0
+        theme.italic = 0
+    }
+    let fonts = fonts_for(o.font, "$text${o.title ?? file_title(o.file)}${o.label ?? ""}", theme.bold != 0, theme.italic != 0)?
+    let page: Page = if o.background is .Some(spec) { read_page(spec)? } else { .Theme }
+    let (report, drawing) = capture(o, text, move theme, move page, fonts)?
+    report.config = config.clone()
+    if !o.dry_run {
+        let picture: Vec<u8> = if vector { std.bytes.of_str(drawing.svg(fonts)?) } else if webp { drawing.webp()? } else { drawing.png() }
+        if o.to_clipboard {
+            if vector || webp { copy_picture(drawing.png())? } else { copy_picture(picture)? }
+            report.copied = true
+        }
+        if target == "-" { return move picture }
+        if !target.is_empty() {
+            std.sys.Fs.write_atomic(target, picture) catch {
+                _ => fail bad_input("cannot write `$target`", "Check that its folder exists and that you may write there")
+            }
+            report.written = true
+        }
+    }
+    std.bytes.of_str(if o.json { "${std.json.encode(report)}\n" } else { report.brief(o).show(false) })
+}
+
+priv fn completions(name: str) -> str fails { Failure } {
+    let shell: cli.Shell = match name {
+        "bash" => .Bash,
+        "zsh" => .Zsh,
+        "fish" => .Fish,
+        _ => fail usage("no completions for `$name`", "Valid shells: bash, zsh, fish"),
+    }
+    cli.complete(cli.describe<Options>("bloodshot"), shell)
+}
+
+/// A refused command line as a failure whose help spares the caller a second call. Asking for help or
+/// for the version also arrives here, with code 0 and the text to print.
+priv fn refused(u: cli.Usage) -> Failure {
+    let message = reason(u)
+    let help: str = if message.starts_with("unexpected argument '-") {
+        "Valid options: ${std.text.join(option_names(), ", ")}"
+    } else { "Run `bloodshot --help` to see what each option takes" }
+    usage(message, help)
+}
+
+priv fn reason(u: cli.Usage) -> str {
+    let first = u.message.trim().split("\n")[0].clone()
+    if first.starts_with("error: ") { first["error: ".len()..].clone() } else { move first }
+}
+
+/// Every long option, read from the help page so that the two cannot disagree.
+priv fn option_names() -> Vec<str> {
+    let page: str = try { let _ = cli.parse<Options>(["--help"])?; "" } catch { u => u.message.clone() }
+    let out: Vec<str> = []
+    for line in page.replace("--[no-]", "--").split("\n") {
+        let words = [w.clone() for w in line.split(" ") if !w.is_empty()]
+        for i in 0..std.num.min(words.len(), 2) {
+            if words[i].starts_with("--") && (i == 0 || words[0].starts_with("-")) { out.push(words[i].clone()) }
+        }
+    }
+    move out
+}
+
+/// Runs one command line. Returns what goes to standard output, and the exit status.
+fn answer(args: Vec<str>) -> (Vec<u8>, u8) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if args.len() == 1 && args[0] == "-v" { return (std.bytes.of_str("$VERSION\n"), 0) }
+    let json = args.contains("--json")
+    let f = try {
+        if args.len() == 0 || json && args.len() == 1 { return (std.bytes.of_str(home()?.show(json)), 0) }
+        let config: Option<Config> = if args.contains("--no-config") { .None } else { read_config()? }
+        if config is .Some(kept) {
+            let all = kept.args.clone()
+            all.append_move(args.clone())
+            // Tell a mistake in the file from one in the command.
+            let _ = cli.parse<Options>(kept.args) catch { u => fail usage("`${kept.path}`: ${reason(u)}", "Correct that line, or pass --no-config") }
+            return (run(cli.parse<Options>(all)?, short_path(kept.path))?, 0)
+        }
+        return (run(cli.parse<Options>(args)?, "")?, 0)
+    } catch {
+        Failure { status, message, help } => Failure { status, message, help },
+        u => {
+            if u.code == 0 { return (std.bytes.of_str("${u.message.trim()}\n"), 0) }
+            refused(u)
+        }
+    }
+    let r = Reply.new()
+    r.text("error", f.message)
+    r.text("help", f.help)
+    (std.bytes.of_str(r.show(json)), f.status)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let (out, status) = answer(std.os.args())
+    // Nobody is left to tell when standard output is closed.
+    try { std.sys.Stdio.write_out(out)? } catch { _ => { return 1 } }
+    status
+}

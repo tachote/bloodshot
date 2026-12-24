@@ -1,0 +1,43 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.20"
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: |
+          curl -fsSLO "https://github.com/anomalyco/blood/raw/v$BLOOD_VERSION/tools/install/install.sh"
+          sh install.sh --version "$BLOOD_VERSION"
+          rm install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood check
+      - run: blood test
+      - run: python3 tools/embed_fonts.py --check
+      - run: blood build bloodshot.main -o bin/bloodshot
+      - name: Check that the skill is up to date
+        run: bin/bloodshot --print-skill | diff skills/bloodshot/SKILL.md -
+      - name: Draw a picture
+        run: |
+          bin/bloodshot app/main.blood -n 1-20 -m cli.Command -o output.png
+          file output.png | grep 'PNG image data'
+          bin/bloodshot app/main.blood -n 1-20 -o output.webp
+          file output.webp | grep 'Web/P image'
+          bin/bloodshot app/main.blood -n 1-20 -b ocean --ligatures -o output.svg
+          python3 -c 'import xml.dom.minidom; xml.dom.minidom.parse("output.svg")'
+      - name: Run the example
+        run: |
+          blood build hello.main -o bin/hello
+          bin/hello
+          file hello.png | grep 'PNG image data'

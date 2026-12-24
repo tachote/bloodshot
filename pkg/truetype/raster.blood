@@ -1,0 +1,146 @@
+namespace truetype
+
+/// Glyph coverage, one byte per pixel (0 outside, 255 inside), row by row from the top.
+pub struct Mask {
+    /// Offset of the left column from the pen position, in pixels.
+    pub left: i64
+    /// Offset of the top row from the baseline, in pixels: negative is above it.
+    pub top: i64
+    pub width: u64
+    pub height: u64
+    pub coverage: Vec<u8>
+}
+
+/// Largest mask side, so a damaged outline cannot ask for gigabytes.
+priv const MAX_SIDE: f64 = 4096.0
+
+pub fn Mask.empty() -> Mask { Mask { left: 0, top: 0, width: 0, height: 0, coverage: [] } }
+
+/// Draws `gid` at `px` pixels per em. Coverage is the exact area of the outline over each pixel.
+pub fn Font.rasterize(f: Font, gid: u64, px: f64) -> Mask fails { Error } {
+    let segs = f.outline(gid)?
+    if segs.len() == 0 { return Mask.empty() }
+    let scale = px / f.units_per_em.to_f64()
+    let min_x = 1.0e9
+    let min_y = 1.0e9
+    let max_x = -1.0e9
+    let max_y = -1.0e9
+    // A quadratic stays inside the hull of its three points, so their bounds are enough.
+    for s in segs {
+        min_x = std.f64.min(min_x, std.f64.min(s.x0, std.f64.min(s.cx, s.x1)))
+        max_x = std.f64.max(max_x, std.f64.max(s.x0, std.f64.max(s.cx, s.x1)))
+        min_y = std.f64.min(min_y, std.f64.min(s.y0, std.f64.min(s.cy, s.y1)))
+        max_y = std.f64.max(max_y, std.f64.max(s.y0, std.f64.max(s.cy, s.y1)))
+    }
+    let left = std.f64.floor(min_x * scale)
+    let top = std.f64.floor(0.0 - max_y * scale)
+    let w = std.f64.ceil(max_x * scale) - left + 1.0
+    let h = std.f64.ceil(0.0 - min_y * scale) - top + 1.0
+    if w > MAX_SIDE || h > MAX_SIDE { fail Error.Truncated }
+    let width = w.to_u64()
+    let height = h.to_u64()
+    let acc = Accumulator { width, height, cells: Vec.filled(width * height + 1, 0.0) }
+    for s in segs {
+        let x0 = s.x0 * scale - left
+        let y0 = 0.0 - s.y0 * scale - top
+        let cx = s.cx * scale - left
+        let cy = 0.0 - s.cy * scale - top
+        let x1 = s.x1 * scale - left
+        let y1 = 0.0 - s.y1 * scale - top
+        let bend = std.f64.abs(x0 - 2.0 * cx + x1) + std.f64.abs(y0 - 2.0 * cy + y1)
+        let steps = if (s.cx == s.x1 && s.cy == s.y1) || bend < 0.05 { 1.0 } else { std.f64.ceil(std.f64.sqrt(bend * 5.0)) + 1.0 }
+        let px0 = x0
+        let py0 = y0
+        for i in 1..=steps.to_u64() {
+            let u = i.to_f64() / steps
+            let v = 1.0 - u
+            let qx = v * v * x0 + 2.0 * v * u * cx + u * u * x1
+            let qy = v * v * y0 + 2.0 * v * u * cy + u * u * y1
+            acc.line(px0, py0, qx, qy)
+            px0 = qx
+            py0 = qy
+        }
+    }
+    Mask { left: left.to_i64(), top: top.to_i64(), width, height, coverage: acc.resolve() }
+}
+
+/// Signed-area accumulation: each cell holds the change in coverage from the cell on its left, so
+/// a running sum along the row recovers the area with no supersampling.
+priv struct Accumulator { width: u64, height: u64, cells: Vec<f64> }
+
+priv fn Accumulator.add(mut a: Accumulator, x: i64, y: u64, v: f64) {
+    // Rounding can put an edge a hair outside the box; its area belongs to the nearest cell.
+    let cx = if x < 0 { 0 } else if x.to_u64() >= a.width { return } else { x.to_u64() }
+    let i = y * a.width + cx
+    a.cells[i] += v
+}
+
+priv fn Accumulator.line(mut a: Accumulator, x0: f64, y0: f64, x1: f64, y1: f64) {
+    if y0 == y1 { return }
+    let down = y0 < y1
+    let dir = if down { 1.0 } else { -1.0 }
+    let ax = if down { x0 } else { x1 }
+    let ay = if down { y0 } else { y1 }
+    let bx = if down { x1 } else { x0 }
+    let by = if down { y1 } else { y0 }
+    let slope = (bx - ax) / (by - ay)
+    let first = std.f64.max(0.0, std.f64.floor(ay)).to_u64()
+    let last = std.f64.min(a.height.to_f64(), std.f64.ceil(by)).to_u64()
+    for y in first..last {
+        let row = y.to_f64()
+        let ya = std.f64.max(row, ay)
+        let yb = std.f64.min(row + 1.0, by)
+        let dy = yb - ya
+        if dy <= 0.0 { continue }
+        let xa = ax + (ya - ay) * slope
+        let xb = ax + (yb - ay) * slope
+        a.span(y, std.f64.min(xa, xb), std.f64.max(xa, xb), dy * dir)
+    }
+}
+
+/// Adds one row's edge from `lo` to `hi`, covering signed height `d`.
+priv fn Accumulator.span(mut a: Accumulator, y: u64, lo: f64, hi: f64, d: f64) {
+    let lo_cell = std.f64.floor(lo)
+    let hi_cell = std.f64.ceil(hi)
+    let i = lo_cell.to_i64()
+    if hi_cell <= lo_cell + 1.0 {
+        // The edge stays inside one column: the area to its right is a trapezoid.
+        let covered = 1.0 - ((lo + hi) / 2.0 - lo_cell)
+        a.add(i, y, d * covered)
+        a.add(i + 1, y, d * (1.0 - covered))
+        return
+    }
+    let inv = 1.0 / (hi - lo)
+    let head = 1.0 - (lo - lo_cell)
+    let done = 0.5 * inv * head * head
+    a.add(i, y, d * done)
+    // Cumulative coverage after each column; each cell receives the difference.
+    let prev = done
+    let n = (hi_cell - lo_cell).to_i64()
+    for k in 1..n {
+        let col = lo_cell + k.to_f64()
+        let right = col + 1.0
+        let full = if right <= hi {
+            ((right + col) / 2.0 - lo) * inv
+        } else {
+            let tail = hi - col
+            1.0 - tail * tail * inv / 2.0
+        }
+        a.add(i + k, y, d * (full - prev))
+        prev = full
+    }
+    a.add(i + n, y, d * (1.0 - prev))
+}
+
+priv fn Accumulator.resolve(a: Accumulator) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(a.width * a.height)
+    for y in 0..a.height {
+        let sum = 0.0
+        for x in 0..a.width {
+            sum += a.cells[y * a.width + x]
+            let c = std.f64.min(1.0, std.f64.abs(sum))
+            out.push(std.f64.round(c * 255.0).to_u8())
+        }
+    }
+    move out
+}

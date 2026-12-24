@@ -1,0 +1,403 @@
+namespace bloodshot
+
+priv fn options(args: Vec<str>) -> Options fails { cli.Usage } { cli.parse<Options>(args)? }
+
+priv fn status_of(args: Vec<str>, text: str) -> u8 fails { cli.Usage } {
+    let o = options(args)?
+    try {
+        let _ = shoot(o, text)?
+        0
+    } catch { Failure { status, .. } => status }
+}
+
+priv fn shoot(o: Options, text: str) -> (Report, Drawing) fails { Failure } {
+    let theme = theme_named(o.theme) ?? { fail usage("no such theme", "") }
+    let fonts = Fonts.only(truetype.Font.parse(jetbrains_mono.regular() catch { _ => [] }) catch { _ => fail broken("font") })
+    if theme.italic != 0 { fonts.italic = .Some(truetype.Font.parse(jetbrains_mono.italic() catch { _ => [] }) catch { _ => fail broken("font") }) }
+    capture(o, text, move theme, if o.background is .Some(spec) { parse_page(spec)? } else { .Theme }, fonts)?
+}
+
+/// What a command line prints, as text.
+priv fn said(args: Vec<str>) -> (str, u8) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.Malformed } {
+    let (out, status) = answer(args)
+    (std.text.from_utf8(out)?, status)
+}
+
+test "tabs become spaces and invisible characters go" {
+    assert clean("a\tb\t\tc").0 == "a   b       c"
+    let (text, dropped) = clean("x\u{202E}y\u{FEFF}\r")
+    assert text == "xy" && dropped == 2
+}
+
+test "lines are numbered, and the last newline does not add one" {
+    let s = Source.read("a\n\nñ b\n", "text", 40)
+    assert s.lines.len() == 3
+    assert s.lines[2].number == 42
+    assert s.lines[2].cells.len() == 3 && s.lines[2].cells[1].at == 2
+}
+
+test "region specs" {
+    let s = Source.read("alpha\nbeta\ngamma\n", "text", 1)
+    assert parse_regions("2", s)? == [Region { line: 2, from: 0, to: 4, whole: true }]
+    assert parse_regions("1:2-3,3:4-99", s)? == [
+        Region { line: 1, from: 1, to: 3, whole: false },
+        Region { line: 3, from: 3, to: 5, whole: false },
+    ]
+    for bad in ["", "0", "x", "3-1", "1:2:3", "1-2-3", "1:0"] {
+        let refused = try { let _ = parse_regions(bad, s)?; false } catch { Failure { status, .. } => status == 2 }
+        assert refused
+    }
+}
+
+test "text is found by cell, and a redaction sees overlapping copies" {
+    let s = Source.read("ñaaa\n", "text", 1)
+    assert find_text("aa", s, false).len() == 1
+    let all = find_text("aa", s, true)
+    assert all.len() == 2 && all[1] == Region { line: 1, from: 2, to: 4, whole: false }
+    assert find_pattern("a+", s)? == [Region { line: 1, from: 1, to: 4, whole: false }]
+}
+
+test "context keeps the lines around marks and counts the hidden ones" {
+    let s = Source.read("1\n2\n3\n4\n5\n6\n7\n8\n9\n", "text", 1)
+    let marks = parse_regions("2,8", s)?
+    assert select(s, [], marks, .Some(1)) == [.Line(0), .Line(1), .Line(2), .Gap(3), .Line(6), .Line(7), .Line(8)]
+    assert select(s, [(3, 4)], [], .None) == [.Line(2), .Line(3)]
+}
+
+test "a redacted value leaves no trace in the pixels" {
+    // Same length, same tone: if any pixel depended on the hidden text, the images would differ.
+    for wrap in ["100", "20"] {
+        let args: Vec<str> = ["--wrap-width", wrap.clone(), "-H", "1", "-l", "python", "--redact"]
+        let a = args.clone()
+        a.push("sk_live_AAAAAAAA")
+        let b = args.clone()
+        b.push("sk_live_WMg#@%&8")
+        let (ra, one) = shoot(options(a)?, "key = 'sk_live_AAAAAAAA' # note\n")?
+        let (_, two) = shoot(options(b)?, "key = 'sk_live_WMg#@%&8' # note\n")?
+        assert ra.redactions >= 1
+        assert one.png() == two.png()
+    }
+}
+
+test "what is asked for and absent stops the run" {
+    // 1: the input lacks it. 2: the command line is wrong.
+    assert status_of(["--redact", "zz"], "a = 1")? == 1
+    assert status_of(["--redact", "a", "-L", "a leak"], "a = 1")? == 1
+    assert status_of(["-m", "zz"], "a = 1")? == 1
+    assert status_of(["-n", "7"], "a = 1")? == 1
+    assert status_of([], " \n ")? == 1
+    assert status_of(["--redact", "a", "--redact-keep", "1"], "a = 1")? == 2
+    assert status_of(["-T", "zz"], "a = 1")? == 2
+    assert status_of(["-l", "klingon"], "a = 1")? == 2
+    assert status_of(["-c", "2"], "a = 1")? == 2
+    assert status_of(["-m", "a", "-c", "2", "-n", "1"], "a = 1")? == 2
+    assert status_of(["-m", "a"], "a = 1")? == 0
+}
+
+test "an over-long line wraps with a warning instead of being cut" {
+    let line: str = ""
+    for _ in 0..400 { line.push("x") }
+    let (report, _) = shoot(options([])?, line)?
+    assert report.width <= 2400 + 56
+    assert report.warnings.len() == 1
+}
+
+test "every theme and language renders" {
+    for t in themes() {
+        let (report, _) = shoot(options(["-T", t.name.clone(), "--window"])?, "let a = 1 // b\n")?
+        assert report.warnings.len() == 0
+    }
+    for l in codelex.languages() {
+        let (report, _) = shoot(options(["-l", l.clone()])?, "a: 'b' # 1\n")?
+        assert report.language == l
+    }
+}
+
+test "the icons in the table exist in the embedded font, and every glyph draws" {
+    let f = icon_font()?
+    for gid in 0..f.num_glyphs { let _ = f.rasterize(gid, 22.0)? }
+    for row in BY_EXTENSION { assert f.glyph_index(row.glyph) is .Some(_) }
+    for row in BY_NAME { assert f.glyph_index(row.glyph) is .Some(_) }
+    assert icon_for("src/Main.GO").glyph == 0xF07D3
+    assert icon_for("Dockerfile.prod").glyph == 0xE650
+    assert icon_for("noidea").glyph == 0xF15B
+}
+
+test "a run writes a PNG that decodes and answers in TOON or JSON" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test } {
+        std.sys.write_text("a.py", "x = 1\ny = 2\n")?
+        let (toon, ok) = said(["a.py", "-o", "a.png", "-m", "x"])?
+        let picture = image.decode(std.sys.Fs.read("a.png")?, image.Caps.default())?
+        assert ok == 0
+        assert toon == "image: a.png\nsize: ${picture.w}x${picture.h}\nlines: 2 of 2\nlanguage: python\nmarks: 1\n"
+        let (json, _) = said(["a.py", "-o", "b.png", "--dry-run", "--json"])?
+        assert json.contains("\"written\":false") && json.contains("\"width\":${picture.w}")
+        assert !std.sys.Fs.exists("b.png")?
+    }
+}
+
+test "every refusal goes to standard output with a way out" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test } {
+        std.sys.write_text("a.py", "x = 1\n")?
+        let cases: Vec<(Vec<str>, u8, str)> = [
+            (["a.py", "--nope"], 2, "--redact-keep"),
+            (["a.py", "-T", "zz"], 2, "dracula"),
+            (["a.py", "-l", "zz"], 2, "python"),
+            (["-T", "nord"], 2, "bloodshot - -t"),
+            (["a.py", "-o", "a.py"], 2, "-o code.png"),
+            (["a.py", "-n", "9"], 1, "lines 1 to 1"),
+            (["zz.py"], 1, "standard input"),
+        ]
+        for (args, want, hint) in cases {
+            let (text, status) = said(args)?
+            assert status == want
+            assert text.starts_with("error: ") && text.contains("\nhelp: ") && text.contains(hint)
+            let with_json = args.clone()
+            with_json.push("--json")
+            let (json, _) = said(with_json)?
+            assert json.starts_with("{\"error\":") && json.contains("\"help\":")
+        }
+        // A secret never comes back in a message.
+        let (text, _) = said(["a.py", "--redact", "hunter2"])?
+        assert text.starts_with("error: ") && !text.contains("hunter2")
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+    }
+}
+
+test "no arguments show the code in this folder, or say there is none" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test } {
+        let (empty, status) = said([])?
+        assert status == 0 && empty.contains("files: 0 source files in this folder\n")
+        std.sys.write_text("b.go", "x")?
+        std.sys.write_text("a.py", "x")?
+        std.sys.write_text("photo.jpg", "x")?
+        let (text, _) = said([])?
+        assert text.contains("count: 2 of 2 source files in this folder\nfiles[2]{name,language}:\n  a.py,python\n  b.go,go\nhelp[")
+    }
+}
+
+test "every spelling of the version answers the same" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test } {
+        for flag in ["-v", "-V", "--version"] {
+            let (text, status) = said([flag.clone()])?
+            assert text == "$VERSION\n" && status == 0
+        }
+    }
+}
+
+test "TOON quotes only what could be misread" {
+    for plain in ["code.png", "a b", "15 of 63", "1597x942", "1.2.3", "x-1", "ñ", "1e", "."] { assert toon_text(plain) == plain }
+    for odd in ["", " a", "a ", "true", "null", "42", "-3.14", "05", "+1", "1e-6", "a,b", "a: b", "[x]", "-x", "#x"] { assert toon_text(odd) == "\"$odd\"" }
+    assert toon_text("a\"b\\c\n\u{1}") == "\"a\\\"b\\\\c\\n\\u0001\""
+}
+
+test "a picture painted in bands is the picture painted whole" {
+    let text = "def f(a):\n\tkey = 'sk_live_AAAA' # ñ │ ▓\n\n\treturn a\n+ x\n- y\n1\n2\n3\n4 ${"long "}line line line line line line\n"
+    let cases: Vec<Vec<str>> = [
+        ["-l", "python"],
+        ["-l", "python", "--window", "-L", "a caption that is long enough to wrap", "-H", "1-3", "-m", "live"],
+        ["-l", "diff", "-T", "github-light", "--redact", "sk_live", "-m", "return", "-c", "1", "--wrap-width", "20"],
+        ["--no-shadow", "-H", "10", "-T", "nord"],
+    ]
+    for args in cases {
+        let (_, d) = shoot(options(args.clone())?, text)?
+        let whole = paint.Canvas.new(d.width, d.height, paint.WHITE)
+        d.paint(mut whole)
+        let back = image.decode(d.png(), image.Caps.default())?
+        assert back.w.to_u64() == d.width && back.h.to_u64() == d.height
+        for y in 0..d.height {
+            for x in 0..d.width {
+                let p = whole.at(x.to_i64(), y.to_i64())
+                let i = (y * d.width + x) * 4
+                assert back.pixels[i] == p.r && back.pixels[i + 1] == p.g && back.pixels[i + 2] == p.b
+            }
+        }
+    }
+}
+
+priv fn drawn(args: Vec<str>, text: str) -> Drawing fails { cli.Usage, Failure } { shoot(options(args)?, text)?.1 }
+
+/// How solid the pixel at `x`, `y` is.
+priv fn alpha_at(pixels: [u8], width: u64, x: u64, y: u64) -> u8 { pixels[(y * width + x) * 4 + 3] }
+
+test "a clear page keeps the window solid and the rest see-through" {
+    let d = drawn(["-l", "python", "-b", "none"], "x = 1\n")?
+    let p = image.decode(d.png(), image.Caps.default()) catch { _ => fail broken("png") }
+    assert alpha_at(p.pixels, d.width, 0, 0) == 0
+    assert alpha_at(p.pixels, d.width, d.width / 2, d.height / 2) == 255
+    // The shadow is in between.
+    let edge = alpha_at(p.pixels, d.width, d.width / 2, d.height - 80)
+    assert edge > 0 && edge < 255
+}
+
+test "a clear page holds the same picture as a page of any color" {
+    let args: Vec<str> = ["-l", "python", "-H", "1", "--padding", "40", "-b"]
+    let a = args.clone()
+    a.push("none")
+    let b = args.clone()
+    b.push("336699")
+    let text = "x = 'hola'\ny = 2\n"
+    let clear = image.decode(drawn(a, text)?.png(), image.Caps.default()) catch { _ => fail broken("png") }
+    let solid = image.decode(drawn(b, text)?.png(), image.Caps.default()) catch { _ => fail broken("png") }
+    let page: [u8; 3] = [0x33, 0x66, 0x99]
+    for i in 0..clear.pixels.len() / 4 {
+        let alpha = clear.pixels[i * 4 + 3].to_i64()
+        for c in 0..3u64 {
+            let over = (clear.pixels[i * 4 + c].to_i64() * alpha + page[c].to_i64() * (255 - alpha)) / 255
+            assert std.num.max(over - solid.pixels[i * 4 + c].to_i64(), solid.pixels[i * 4 + c].to_i64() - over) <= 3
+        }
+    }
+}
+
+test "a font without usable letters is refused" {
+    assert can_draw_code(truetype.Font.parse(jetbrains_mono.regular() catch { _ => [] }) catch { _ => fail broken("font") })
+    // The icons have no `M`.
+    assert !can_draw_code(icon_font()?)
+}
+
+test "comments are in italics where the theme says so" {
+    let slanted = drawn(["-l", "python", "-T", "tokyo-night"], "x = 1  # -> no日\n")?
+    let cells = slanted.source.lines[0].cells
+    assert cells[0].code == 'x' && cells[7].code == '#' + ITALIC
+    // What the italic font lacks stays as it was.
+    assert cells[14].code == 0x65E5
+    assert drawn(["-l", "python"], "x = 1  # no\n")?.source.lines[0].cells[7].code == '#'
+    let joined = drawn(["-l", "python", "-T", "tokyo-night", "--ligatures"], "x = 1  # -> no\n")?
+    assert joined.source.lines[0].cells[10].code >= ITALIC + JOINED
+}
+
+test "backgrounds" {
+    assert parse_page("#fff")? is .Flat(_) && parse_page("1e1e2e")? is .Flat(_)
+    assert parse_page("ff7e5f-#feb47b")? is .Blend(_, _) && parse_page("ocean")? is .Blend(_, _)
+    for bad in ["", "zz", "12345", "fff-", "a-b-c", "#fff-zz"] {
+        assert (try parse_page(bad)).is_err()
+    }
+}
+
+test "scale changes the size and nothing else" {
+    let one = drawn(["-l", "go", "--scale", "1"], "x := 1\n")?
+    let two = drawn(["-l", "go"], "x := 1\n")?
+    let four = drawn(["-l", "go", "--scale", "4"], "x := 1\n")?
+    // Rounding a cell to whole pixels moves the width a little.
+    assert one.width * 2 >= two.width - 24 && one.width * 2 <= two.width + 24
+    assert four.width >= two.width * 2 - 48 && four.width <= two.width * 2 + 48
+    assert status_of(["--scale", "0"], "x")? == 2 && status_of(["--scale", "5"], "x")? == 2
+}
+
+test "wide characters take two cells and columns still count characters" {
+    let s = Source.read("a日本b\n", "text", 1)
+    assert s.lines[0].cells.len() == 6
+    assert parse_regions("1:2-3", s)? == [Region { line: 1, from: 1, to: 5, whole: false }]
+    assert find_text("本", s, true) == [Region { line: 1, from: 3, to: 5, whole: false }]
+    // Overlapping search moves on past a wide character.
+    assert find_text("日", Source.read("日日日\n", "text", 1), true).len() == 3
+}
+
+test "a diff trimmed by hand keeps its colors" {
+    // The first hunk promises more lines than it has, and the second one fewer.
+    let text = "--- a/x.py\n+++ b/x.py\n@@ -1,9 +1,9 @@\n-def f():\ndiff --git a/y.js b/y.js\n--- a/y.js\n+++ b/y.js\n@@ -1 +1 @@\n-const a = 1\n+const a = 2\n+const b = 3\nétait\n-- \n"
+    let s = Source.read(text, "diff", 1)
+    assert s.lines[3].cells[1].tone is .Keyword
+    assert s.lines[5].change == .None && s.lines[6].change == .None
+    assert s.lines[5].cells[0].tone == s.lines[0].cells[0].tone
+    assert s.lines[10].cells[1].tone is .Keyword && s.lines[10].change == .Added
+    assert s.lines[11].change == .None && s.lines[12].change == .None
+}
+
+test "a wrapped line breaks after a space, and a hidden one tells nothing" {
+    let words = "aaaaaaaaaaaaa bbbbbbbbb ccc\n"
+    let s = Source.read(words, "text", 1)
+    assert break_at(s.lines[0], 0, 20, []) == 14
+    assert break_at(s.lines[0], 0, 20, [Region { line: 1, from: 10, to: 16, whole: false }]) == 20
+    assert break_at(Source.read("aaaaaaaaaaaaaaaaaaa日b\n", "text", 1).lines[0], 0, 20, []) == 19
+}
+
+test "a diff is colored in the language of each file" {
+    let text = "diff --git a/x.py b/x.py\n--- a/x.py\n+++ b/x.py\n@@ -1,2 +1,2 @@\n def f():\n--- 1\n+    return 1\n--- a/y.sql\n+++ b/y.sql\n@@ -1 +0,0 @@\n--- note\n"
+    let s = Source.read(text, "diff", 1)
+    assert s.lines[4].cells[1].tone is .Keyword && s.lines[6].cells[5].tone is .Keyword
+    // `--- 1` is a deleted `-- 1`, because the hunk still owes a line.
+    assert s.lines[5].change == .Deleted && s.lines[6].change == .Added && s.lines[7].change == .None
+    assert s.lines[10].change == .Deleted && s.lines[10].cells[1].tone is .Comment
+}
+
+test "signs join in a ligature, but never with a hidden one" {
+    let plain = drawn(["-l", "go"], "a <- b\n")?
+    let joined = drawn(["-l", "go", "--ligatures"], "a <- b\n")?
+    assert plain.source.lines[0].cells[2].code == '<'
+    assert joined.source.lines[0].cells[2].code >= JOINED && joined.width == plain.width
+    let half = drawn(["-l", "go", "--ligatures", "--redact-re", "-"], "a <- b\n")?
+    assert half.source.lines[0].cells[2].code == '<'
+    // What was joined is text for whoever searches: marks are found before.
+    assert drawn(["-l", "go", "--ligatures", "-m", "<-"], "a <- b\n")?.marks.len() == 1
+}
+
+test "options that need something say so" {
+    assert status_of(["--focus"], "a")? == 2
+    assert status_of(["--focus", "-H", "1"], "a")? == 0
+    assert status_of(["--added", "9"], "a")? == 1
+    assert status_of(["--deleted", "1"], "a")? == 0
+    assert status_of(["-b", "nope"], "a")? == 2
+}
+
+test "an SVG holds the picture and never a hidden value" {
+    let d = drawn(["-l", "python", "-b", "ocean", "--window", "-L", "a & b", "-t", "<x>", "--redact", "Q"], "x = 'QQQ' # ok\n")?
+    let font = Fonts.only(truetype.Font.parse(jetbrains_mono.regular() catch { _ => [] }) catch { _ => fail broken("font") })
+    let svg = d.svg(font)?
+    assert svg.starts_with("<svg xmlns=") && svg.ends_with("</svg>\n")
+    assert svg.contains("<title>&lt;x&gt;</title>") && svg.contains("linearGradient")
+    // 81 is Q, and the letters of the file are outlines named by their code.
+    assert !svg.contains("g26-81\"") && svg.contains("g26-120\"")
+}
+
+test "a VS Code theme, with comments, trailing commas and a base" {
+    let base = "{ \"colors\": {\"editor.background\": \"#101010\"}, \"tokenColors\": [{\"scope\": \"string\", \"settings\": {\"foreground\": \"#111213\"}}] }"
+    let top = "// a theme\n{ \"name\": \"Mine\", /* x */ \"colors\": {\"editor.foreground\": \"#ffffff80\",},\n \"tokenColors\": [{\"scope\": [\"keyword\", \"a b\"], \"settings\": {\"foreground\": \"#abc\"}}, {\"scope\": \"keyword.control, comment\", \"settings\": {\"foreground\": \"#010203\"}}, {\"scope\": \"comment\", \"settings\": {\"fontStyle\": \"italic\"}}, {\"scope\": \"keyword.control\", \"settings\": {\"fontStyle\": \"bold underline\"}},] }"
+    let t = theme_from_json([without_comments(base), without_comments(top)], "x/mine.json")?
+    assert t.name == "Mine" && t.background == paint.rgb(0x101010) && t.text == paint.rgb(0x888888)
+    assert t.keyword == paint.rgb(0x010203) && t.comment == paint.rgb(0x010203) && t.string == paint.rgb(0x111213)
+    assert t.operator == paint.rgb(0xaabbcc)
+    assert t.italic == tone_bit(.Comment) && t.bold == tone_bit(.Keyword)
+}
+
+test "options kept in a file apply, and the command line wins" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test } {
+        std.sys.write_text("a.py", "x = 1\n")?
+        assert config_args("# note\n--theme nord\n\n --title a  b \n--window")? == ["--theme", "nord", "--title", "a  b", "--window"]
+        assert (try config_args("theme nord")).is_err()
+        let (text, status) = said(["a.py", "-T", "nord", "-T", "dracula", "--json", "--window", "--no-window"])?
+        assert status == 0 && text.contains("\"theme\":\"dracula\"")
+    }
+}
+
+test "the picture goes to standard output, a file or the clipboard" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test } {
+        std.sys.write_text("a.py", "x = 1\n")?
+        let (png, _) = answer(["a.py", "-o", "-"])
+        assert png.view_of()[1..4].eq(b"PNG") && !std.sys.Fs.exists("output.png")?
+        std.sys.Fs.create_dir(std.sys.temp_dir())?
+        let (copied, status) = said(["a.py", "--copy"])?
+        assert status == 0 && copied.starts_with("copied: true\n") && !std.sys.Fs.exists("output.png")?
+        let (_, svg) = said(["a.py", "-o", "a.SVG"])?
+        assert svg == 0 && std.sys.Fs.read_text("a.SVG")?.starts_with("<svg")
+        assert said(["a.py", "-o", "a.jpg"])?.1 == 2
+    }
+}
+
+test "a WebP file holds the picture, and a page can be a picture" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test } {
+        std.sys.write_text("a.py", "x = 1\n")?
+        let back = paint.Canvas.new(8, 8, paint.rgb(0x204060))
+        std.sys.Fs.write_atomic("back.png", flatpng.encode(8, 8, back.rows()))?
+        for (name, page) in [("a", "none"), ("b", "back.png"), ("c", "204060")] {
+            assert said(["a.py", "-b", page.clone(), "-o", "$name.png"])?.1 == 0 && said(["a.py", "-b", page.clone(), "-o", "$name.webp"])?.1 == 0
+            assert std.sys.Fs.read("$name.webp")?.view_of()[8..16].eq(b"WEBPVP8L")
+        }
+        // A picture of one color is a page of that color.
+        let one = image.decode(std.sys.Fs.read("b.png")?, image.Caps.default()) catch { _ => fail broken("png") }
+        let two = image.decode(std.sys.Fs.read("c.png")?, image.Caps.default()) catch { _ => fail broken("png") }
+        assert one.pixels == two.pixels
+        assert said(["a.py", "-b", "back.png", "-o", "b.svg"])?.1 == 0 && std.sys.Fs.read_text("b.svg")?.contains("data:image/png;base64,")
+        assert said(["a.py", "-b", "none.png", "-o", "d.png"])?.1 == 1 && said(["a.py", "-b", "a.jpg"])?.1 == 1
+    }
+}

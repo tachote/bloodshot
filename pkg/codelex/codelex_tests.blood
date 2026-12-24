@@ -1,0 +1,70 @@
+namespace codelex
+
+/// `text`'s spans as `Tone:text` words, one line after another, without spaces and plain text.
+priv fn shown(language: str, text: str) -> str {
+    let h = Highlighter.new(language)
+    let out: str = ""
+    for line in text.split("\n") {
+        let spans: Vec<syntax.Span> = []
+        h.line(line, mut spans)
+        let last: u64 = 0
+        for s in spans {
+            assert s.start >= last && s.end <= line.len()
+            last = s.end
+            if s.tone is .Space | .Punctuation | .Operator { continue }
+            let word: str = line[s.start..s.end]
+            out.push("${s.tone}".replace("Tone.", ""))
+            out.push(":$word ")
+        }
+    }
+    out.trim()
+}
+
+test "Go: declarations, calls and a raw string across lines" {
+    assert shown("go", "func (s *Srv) Get(id int) error { // hi") == "Keyword:func Variable:s Type:Srv Type:Get Variable:id Type:int Type:error Comment:// hi"
+    assert shown("go", "q := `a\nb` + x.Y") == "Variable:q StringLit:`a StringLit:b` Variable:x Type:Y"
+}
+
+test "Java: annotations, block comments across lines and text blocks" {
+    assert shown("java", "@Test void f() {} /* a\nb */ int x = 0x1F;") == "Function:@Test Type:void Function:f Comment:/* a Comment:b */ Type:int Variable:x Number:0x1F"
+}
+
+test "PHP and Ruby sigils" {
+    assert shown("php", "$$id = $$_GET['id']; # x") == "Variable:$$id Variable:$$_GET StringLit:'id' Comment:# x"
+    assert shown("ruby", "get :name, to: 'x'") == "Variable:get Constant::name Variable:to StringLit:'x'"
+}
+
+test "YAML: keys, scalars, comments and block text" {
+    assert shown("yaml", "- name: a b # c\n  port: 80\n  url: http://x:1\n  run: |\n    echo: hi\n  on: true") == "Property:name StringLit:a b Comment:# c Property:port Number:80 Property:url StringLit:http://x:1 Property:run StringLit:echo: hi Property:on Constant:true"
+    assert shown("yaml", "a: [1, 'x', {b: no}]") == "Property:a Number:1 StringLit:'x' Property:b Constant:no"
+}
+
+test "TOML and INI" {
+    assert shown("toml", "[tool.x]\nv = \"1\" # c") == "Type:[tool.x] Property:v  StringLit:\"1\" Comment:# c"
+    assert shown("ini", "; c\nKEY=va lue") == "Comment:; c Property:KEY StringLit:va lue"
+}
+
+test "HTML: tags, attributes, comments and an embedded script" {
+    assert shown("html", "<a href=\"x\">t &amp; u</a><!-- c\nd -->") == "Keyword:a Property:href StringLit:\"x\" Constant:&amp; Keyword:a Comment:<!-- c Comment:d -->"
+    assert shown("html", "<script>let x = 1</script>").contains("Keyword:let")
+}
+
+test "CSS: selectors, properties and values" {
+    assert shown("css", ".a:hover {\n  color: #fff;\n  margin: 1.5rem auto;\n}") == "Type:.a Function:hover Property:color Number:#fff Property:margin Number:1.5rem StringLit:auto"
+}
+
+test "every language survives awkward input" {
+    let nasty = "\"\n'\n`\n/*\n*/ é中 \\\n<!--\n<a b='\n>'\n$$\n@\n#\n:\n{\n}\n---\n- - x: |\n   y\n```js\nlet\n```\n0x.e+\n[\n=\n&\n\"\\"
+    for l in languages() { let _ = shown(l, nasty) }
+    assert languages().len() == 125
+}
+
+test "names, paths and shebangs resolve" {
+    assert resolve("TS") == .Some("typescript")
+    assert resolve("klingon") == .None
+    assert from_path("/x/Dockerfile.prod") == .Some("dockerfile")
+    assert from_path("a/b.tf") == .Some("hcl")
+    assert from_path("LICENSE") == .None
+    assert from_shebang("#!/usr/bin/env python3") == .Some("python")
+    assert from_shebang("#!/bin/bash -e") == .Some("shell")
+}
