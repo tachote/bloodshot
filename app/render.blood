@@ -21,38 +21,99 @@ pub struct Shot {
     pub ligatures: bool
     /// Cells per row, or `.None` to wrap only what does not fit.
     pub wrap: Option<u64>
+    /// Explanations under the window, numbered from 1 as the pins beside the code are.
+    pub notes: Vec<str>
+    /// Something else for the footnote to say, or empty.
+    pub remark: str
+    pub layout: Layout
+}
+
+/// Where the second part goes.
+@derive(Copy, Eq, Show)
+pub enum Layout {
+    /// Beside the first one while the picture stays narrow enough to read in a page, or else under it.
+    Auto
+    Beside
+    Stacked
+}
+
+/// A text to lay out: the window holds one, or several side by side.
+pub struct Part {
+    pub source: Source
+    pub shown: Vec<Shown>
     pub marks: Vec<Region>
     pub redactions: Vec<Region>
+    /// Which note, from 1, talks about a region. The region is in `marks` too.
+    pub pins: Vec<(u64, Region)>
+    /// Leave out what is far from the marks in very long lines.
+    pub cut: bool
+    pub head: Option<Head>
 }
+
+/// What a bar above a part says it is.
+pub struct Head {
+    pub title: str
+    /// A few words in a pill beside the title, or empty.
+    pub badge: str
+    pub mood: Mood
+    /// What follows the pill in smaller letters, cut to fit, or empty.
+    pub detail: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum Mood { Neutral, Good, Caution, Bad }
 
 /// A picture laid out and ready to paint, whole or a band at a time.
 pub struct Drawing {
     pub width: u64
     pub height: u64
-    pub marks: Vec<Box>
-    pub redactions: Vec<Box>
     pub warnings: Vec<str>
-    priv source: Source
     priv shot: Shot
-    priv rows: Vec<Placed>
+    priv panes: Vec<Pane>
     priv code: Face
     priv small: Face
     priv icons: Face
     priv win: paint.Rect
     priv bar: i64
-    priv gutter: i64
-    priv code_x: i64
     priv line_h: i64
     priv tab_chrome: i64
     priv note: str
     priv note_h: i64
     priv caption: Vec<str>
+    /// The lines of each note.
+    priv notes: Vec<Vec<str>>
     priv z: Scale
     priv margin: i64
+    /// The bar with the tab or with the heads.
     priv tab_h: i64
     /// How far a glyph may reach out of its row.
     priv overhang: i64
 }
+
+/// A part in its place.
+priv struct Pane {
+    source: Source
+    hidden: Vec<Region>
+    head: Option<Head>
+    rows: Vec<Placed>
+    marks: Vec<Box>
+    redactions: Vec<Box>
+    pins: Vec<Pin>
+    /// Lines of the source in sight.
+    visible: u64
+    /// Where its head starts, and where its room ends.
+    top: i64
+    bottom: i64
+    x0: i64
+    x1: i64
+    gutter: i64
+    /// From `x0`.
+    code_x: i64
+}
+
+/// The number of a note, beside the row it talks about.
+@derive(Copy)
+priv struct Pin { note: u64, x: i64, y0: i64, y1: i64 }
 
 // Sizes in pixels at scale 2, the usual one. They follow taker's, which are laid out for a 2x screen.
 const CODE_PX: f64 = 26.0
@@ -77,7 +138,16 @@ const MARK_PAD: i64 = 3
 const MARK_BAR: i64 = 4
 const MARK_BORDER: i64 = 2
 const WINDOW_BAR: i64 = 46
+const HEAD_BAR: i64 = 54
+const BADGE_GAP: i64 = 18
+const BADGE_PAD: i64 = 12
+/// Between two panes.
+const DIVIDER: i64 = 2
+const PIN: i64 = 30
+const PIN_GAP: i64 = 6
 const MIN_CELLS: u64 = 20
+/// Past this width, two parts side by side get too small to read in a page.
+const BESIDE_WIDTH: i64 = 2000
 const MAX_WIDTH: i64 = 2400
 /// Browsers stop decoding a little past this height.
 const MAX_HEIGHT: i64 = 32_000
@@ -104,6 +174,10 @@ fn Scale.f(z: Scale, n: i64) -> f64 { z.px(n).to_f64() }
 @derive(Copy)
 priv enum Row {
     Gap(u64)
+    /// Headers `from..to`, folded.
+    Fold { from: u64, to: u64 }
+    /// This many characters of a long line, left out.
+    Cut(u64)
     /// Cells `from..to` of a line. Rows after the first of a wrapped line have `from > 0`.
     Text { line: u64, from: u64, to: u64 }
 }
@@ -116,22 +190,62 @@ priv struct Placed { row: Row, y0: i64, y1: i64, marked: bool, redacted: bool, c
 @derive(Copy, Eq)
 pub struct Box { pub x0: i64, pub x1: i64, pub y0: i64, pub y1: i64 }
 
-priv fn rows_of(source: Source, shown: [Shown], wrap: Option<u64>, redactions: [Region]) -> Vec<Row> {
+/// Cells of a line past which it is cut.
+priv const LONG_LINE: u64 = 720
+/// Cells kept on each side of a mark in a line that is cut.
+priv const NEAR: u64 = 180
+
+/// The cells of a line to show, as `from..to`: all of them, or with `cut` and a very long line, its start and what is
+/// near a mark.
+fn stretches(l: Line, marks: [Region], cut: bool) -> Vec<(u64, u64)> {
+    let n = l.cells.len()
+    if !cut || n <= LONG_LINE { return [(0, n)] }
+    let near: Vec<(u64, u64)> = []
+    for m in marks {
+        if m.line == l.number && !m.whole { near.push((m.from - std.num.min(m.from, NEAR), std.num.min(n, m.to + NEAR))) }
+    }
+    if near.len() == 0 { return [(0, whole_cell(l, LONG_LINE))] }
+    near.push((0, NEAR / 2))
+    near.sort_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<(u64, u64)> = []
+    for (a, b) in near {
+        let last = out.len()
+        // A small hole is not worth a row.
+        if last > 0 && a <= out[last - 1].1 + NEAR / 2 { out[last - 1].1 = std.num.max(out[last - 1].1, b) } else { out.push((a, b)) }
+    }
+    [(whole_cell(l, a), whole_cell(l, b)) for (a, b) in out]
+}
+
+/// `at`, or the cell after when it would split a wide character.
+priv fn whole_cell(l: Line, at: u64) -> u64 { if at < l.cells.len() && l.cells[at].code == REST { at + 1 } else { at } }
+
+fn cut_label(cells: u64) -> str {
+    let s = if cells == 1 { "" } else { "s" }
+    "··· $cells character$s skipped"
+}
+
+priv fn rows_of(source: Source, shown: [Shown], wrap: Option<u64>, redactions: [Region], marks: [Region], cut: bool) -> Vec<Row> {
     let out: Vec<Row> = []
     for s in shown {
         match s {
             .Gap(n) => out.push(.Gap(n)),
+            .Fold { from, to } => out.push(.Fold { from, to }),
             .Line(i) => {
-                let n = source.lines[i].cells.len()
                 let from: u64 = 0
-                if wrap is .Some(w) {
-                    while n - from > w {
-                        let to = break_at(source.lines[i], from, w, redactions)
-                        out.push(.Text { line: i, from, to })
-                        from = to
+                for (start, end) in stretches(source.lines[i], marks, cut) {
+                    if start > from { out.push(.Cut(start - from)) }
+                    from = start
+                    if wrap is .Some(w) {
+                        while end - from > w {
+                            let to = break_at(source.lines[i], from, w, redactions)
+                            out.push(.Text { line: i, from, to })
+                            from = to
+                        }
                     }
+                    out.push(.Text { line: i, from, to: end })
+                    from = end
                 }
-                out.push(.Text { line: i, from, to: n })
+                if from < source.lines[i].cells.len() { out.push(.Cut(source.lines[i].cells.len() - from)) }
             }
         }
     }
@@ -199,24 +313,23 @@ priv fn wrap_words(text: str, cells: u64) -> Vec<str> {
     move out
 }
 
-priv fn footnote(source: Source, shown: [Shown], redactions: u64) -> str {
-    let visible: u64 = 0
-    for s in shown {
-        if s is .Line(_) { visible += 1 }
+priv fn footnote(panes: [Pane], redactions: u64, remark: str) -> str {
+    let notes: Vec<str> = []
+    for p in panes {
+        if p.visible == p.source.lines.len() { continue }
+        let count = "${p.visible} of ${p.source.lines.len()} lines"
+        if panes.len() > 1 && p.head is .Some(h) { notes.push("${h.title.ascii_lower_str()}: $count") } else { notes.push(count) }
     }
-    let out: str = ""
-    if visible < source.lines.len() { out.push("$visible of ${source.lines.len()} lines") }
     if redactions > 0 {
-        if !out.is_empty() { out.push(" · ") }
         let s = if redactions == 1 { "" } else { "s" }
-        out.push("$redactions region$s redacted")
+        notes.push("$redactions region$s redacted")
     }
-    move out
+    if !remark.is_empty() { notes.push(remark.clone()) }
+    std.text.join(notes, " · ")
 }
 
-/// Lays out the `shown` lines of `source`, to be drawn with `fonts`: the first one, and the others for
-/// what it lacks.
-pub fn arrange(move source: Source, shown: [Shown], move shot: Shot, fonts: Fonts) -> Drawing fails { Failure } {
+/// Lays out `parts`, to be drawn with `fonts`: the first one, and the others for what it lacks.
+pub fn arrange(move parts: Vec<Part>, move shot: Shot, fonts: Fonts) -> Drawing fails { Failure } {
     let warnings: Vec<str> = []
     let z = Scale { k: shot.scale.to_f64() / 2.0 }
     let code = Face.new(fonts.list[0], CODE_PX * z.k, 'M')
@@ -226,16 +339,130 @@ pub fn arrange(move source: Source, shown: [Shown], move shot: Shot, fonts: Font
         warnings.push("the font is not monospaced, so its letters are spaced unevenly")
     }
 
+    let line_h = ((code.ascent + code.descent).to_f64() * LINE_HEIGHT).to_i64()
+    let tab_chrome = (z.px(TAB_PAD) + icons.advance + z.px(TAB_GAP)) * 2
+    let heads = parts.view_of().any({ p => p.head is .Some(_) })
+    let tab_h = if heads { z.px(HEAD_BAR) } else if shot.tab { z.px(TAB_BAR) } else { 0 }
+    let bar = if shot.window { z.px(WINDOW_BAR) } else { 0 }
+    let margin = if shot.padding is .Some(p) { (p.to_f64() * z.k).to_i64() } else { z.px(if shot.page is .Theme { MARGIN } else { WIDE_MARGIN }) }
+
+    let frames: Vec<Frame> = []
+    for p in parts {
+        let need = if p.head is .Some(h) {
+            let badge = if h.badge.is_empty() { 0 } else { z.px(BADGE_GAP) + z.px(BADGE_PAD) * 2 + small.width(h.badge) }
+            z.px(GUTTER_LEFT) * 2 + code.width(h.title) + badge
+        } else if shot.tab { tab_chrome + code.width(shot.title) } else { 0 }
+        frames.push(measure(p, shot, code, z, need, mut warnings))
+    }
+    let beside: i64 = 0
+    let widest: i64 = 0
+    for f in frames {
+        beside += f.width
+        widest = std.num.max(widest, f.width)
+    }
+    let stacked = parts.len() > 1 && match shot.layout { .Auto => beside > z.px(BESIDE_WIDTH), .Beside => false, .Stacked => true }
+    if stacked {
+        // One gutter for all, so that the code lines up.
+        let gutter: i64 = 0
+        for f in frames { gutter = std.num.max(gutter, f.gutter) }
+        widest = 0
+        for i in 0..frames.len() {
+            let more = gutter - frames[i].gutter
+            frames[i].gutter = gutter
+            frames[i].code_x += more
+            frames[i].width += more
+            widest = std.num.max(widest, frames[i].width)
+        }
+        for i in 0..frames.len() { frames[i].width = widest }
+    }
+
+    let x = margin
+    let top = margin + bar
+    let bottom = top
+    let panes: Vec<Pane> = []
+    for p in move parts {
+        if panes.len() > 0 {
+            if stacked {
+                top = bottom + z.px(PAD_Y) + z.px(DIVIDER)
+                x = margin
+            } else { x += z.px(DIVIDER) }
+        }
+        let pane = lay_out(move p, frames[panes.len()], code, z, x, top, top + tab_h + z.px(PAD_Y), line_h)
+        x = pane.x1
+        bottom = std.num.max(bottom, pane.rows[pane.rows.len() - 1].y1)
+        panes.push(move pane)
+    }
+    for i in 0..panes.len() { panes[i].bottom = if stacked && i + 1 < panes.len() { panes[i + 1].top - z.px(DIVIDER) } else { bottom + z.px(PAD_Y) } }
+    let win = rect(margin, margin, x, bottom + z.px(PAD_Y))
+    let redactions: u64 = 0
+    for p in panes { redactions += p.redactions.len() }
+
+    // The footnote and the caption sit under the window: they are about the picture, not in it.
+    let outer_w = win.x1 + margin
+    let note = if shot.footnote { footnote(panes, redactions, shot.remark) } else { "" }
+    let caption = wrap_words(shot.caption, ((win.width() - z.px(GUTTER_LEFT) * 2) / code.advance).to_u64())
+    let note_h = if note.is_empty() { 0 } else { small.ascent + small.descent + z.px(16) }
+    let caption_h = if caption.len() == 0 { 0 } else { caption.len().to_i64() * line_h + z.px(12) }
+    let notes = [wrap_words(n, ((win.width() - z.px(GUTTER_LEFT) * 2 - z.px(PIN + CODE_GAP)) / code.advance).to_u64()) for n in shot.notes]
+    let notes_h: i64 = 0
+    for n in notes { notes_h += n.len().to_i64() * line_h }
+    if notes_h > 0 { notes_h += z.px(if caption.len() > 0 { 24 } else { 12 }) }
+    let outer_h = win.y1 + margin + note_h + caption_h + notes_h
+    if outer_h > MAX_HEIGHT {
+        fail bad_input("the image would be ${outer_h}px tall, past the ${MAX_HEIGHT}px a browser opens", "Draw fewer lines with ${lines_option(heads)}, or only the marked ones with `-m \"<text>\" -c 4`")
+    }
+    if outer_h > 8000 { warnings.push("the image is ${outer_h}px tall: ${if heads { "--nr, --ns" } else { "--lines" }} or --context would make it readable") }
+
+    let d = Drawing {
+        width: outer_w.to_u64(), height: outer_h.to_u64(), warnings: move warnings,
+        shot: move shot, panes: move panes, code: move code, small: move small, icons: move icons,
+        win, bar, line_h, tab_chrome, note: move note, note_h, caption: move caption, notes: move notes, z, margin, tab_h, overhang: 0,
+    }
+    if d.shot.ligatures { d.join_signs(fonts) }
+    if d.shot.theme.bold | d.shot.theme.italic != 0 { d.dress(fonts) }
+    d.load_glyphs(fonts)?
+    let invisible: u64 = 0
+    for p in d.panes { invisible += p.source.invisible }
+    if invisible > 0 { d.warnings.push("$invisible invisible characters (bidi controls, zero-width, control codes) are not drawn") }
+    move d
+}
+
+/// The option that chooses lines, for a message.
+priv fn lines_option(heads: bool) -> str { (if heads { HTTP_OWN } else { CODE_OWN }).lines.clone() }
+
+/// The measures of a pane, before it has a place.
+@derive(Copy)
+priv struct Frame { gutter: i64, code_x: i64, wrap: Option<u64>, visible: u64, width: i64 }
+
+/// How many notes talk about the line that most of them talk about.
+priv fn most_pins(pins: [(u64, Region)]) -> u64 {
+    let most: u64 = 0
+    for p in pins {
+        let notes: Set<u64> = Set.new()
+        for q in pins { if q.1.line == p.1.line { let _ = notes.insert(q.0) } }
+        most = std.num.max(most, notes.len())
+    }
+    most
+}
+
+/// The room a part takes: at least `need` pixels wide.
+priv fn measure(part: Part, shot: Shot, code: Face, z: Scale, need: i64, mut warnings: Vec<str>) -> Frame {
+    let source = part.source
     let digits = "${source.lines[source.lines.len() - 1].number}".len().to_i64()
-    let gutter = if shot.numbers { z.px(GUTTER_LEFT) + digits * code.advance + z.px(GUTTER_RIGHT) } else { z.px(CODE_GAP) }
+    let pins = most_pins(part.pins).to_i64() * (z.px(PIN) + z.px(PIN_GAP))
+    let gutter = pins + if shot.numbers { z.px(GUTTER_LEFT) + digits * code.advance + z.px(GUTTER_RIGHT) } else { z.px(CODE_GAP) }
     // Room for the signs of the lines the caller calls added or deleted.
     let signs = source.language != "diff" && source.lines.view_of().any({ l => !(l.change is .None) })
     let code_x = gutter + 1 + z.px(CODE_GAP) + if signs { code.advance } else { 0 }
     let max_width = z.px(MAX_WIDTH)
     let fits = ((max_width - code_x - z.px(PAD_X)) / code.advance).to_u64()
     let widest: u64 = MIN_CELLS
-    for s in shown {
-        if s is .Line(i) { widest = std.num.max(widest, source.lines[i].cells.len()) }
+    let visible: u64 = 0
+    for s in part.shown {
+        if s is .Line(i) {
+            widest = std.num.max(widest, source.lines[i].cells.len())
+            visible += 1
+        }
     }
     let wrap: Option<u64> = .None
     if shot.wrap is .Some(w) {
@@ -244,79 +471,88 @@ pub fn arrange(move source: Source, shown: [Shown], move shot: Shot, fonts: Font
         wrap = .Some(fits)
         warnings.push("lines longer than $fits columns are wrapped: they would pass ${max_width}px")
     }
-    let rows = rows_of(source, shown, wrap, shot.redactions)
     let cells = std.num.min(widest, wrap ?? widest)
+    Frame { gutter, code_x, wrap, visible, width: std.num.min(max_width, std.num.max(code_x + cells.to_i64() * code.advance + z.px(PAD_X), need)) }
+}
 
-    let line_h = ((code.ascent + code.descent).to_f64() * LINE_HEIGHT).to_i64()
-    let tab_chrome = (z.px(TAB_PAD) + icons.advance + z.px(TAB_GAP)) * 2
-    let tab_need = if shot.tab { tab_chrome + code.width(shot.title) } else { 0 }
-    let tab_h = if shot.tab { z.px(TAB_BAR) } else { 0 }
-    let gap_h = z.px(GAP_ROW)
-    let width = std.num.min(max_width, std.num.max(code_x + cells.to_i64() * code.advance + z.px(PAD_X), tab_need))
-    let height = tab_h + z.px(PAD_Y) * 2
-    for r in rows { height += if r is .Gap(_) { gap_h } else { line_h } }
-    let bar = if shot.window { z.px(WINDOW_BAR) } else { 0 }
+/// Places the lines of one part from `y` on, in a pane whose corner is at `x0` and `top`.
+priv fn lay_out(move part: Part, frame: Frame, code: Face, z: Scale, x0: i64, top: i64, y: i64, line_h: i64) -> Pane {
+    let Part { source, shown, marks, redactions, pins, cut, head } = move part
+    let Frame { gutter, code_x, wrap, visible, width } = frame
+    let rows = rows_of(source, shown, wrap, redactions, marks, cut)
+    let x1 = x0 + width
 
-    let margin = if shot.padding is .Some(p) { (p.to_f64() * z.k).to_i64() } else { z.px(if shot.page is .Theme { MARGIN } else { WIDE_MARGIN }) }
-    let win = rect(margin, margin, margin + width, margin + bar + height)
+    let pinned: Vec<Pin> = []
+    // The notes already beside each line, as (note, line).
+    let told: Set<(u64, u64)> = Set.new()
     let placed: Vec<Placed> = []
     let mark_boxes: Vec<Box> = []
     let redact_boxes: Vec<Box> = []
-    let y = win.y0 + bar + tab_h + z.px(PAD_Y)
+    let y = y
     for r in rows {
-        let y1 = y + if r is .Gap(_) { gap_h } else { line_h }
+        let y1 = y + if r is .Text { .. } { line_h } else { z.px(GAP_ROW) }
         let marked = false
         let redacted = false
         let change: Change = .None
         if r is .Text { line, from, to } {
             let number = source.lines[line].number
             change = source.lines[line].change
-            for m in shot.marks {
+            for m in marks {
                 if m.line != number { continue }
                 if m.whole {
-                    mark_boxes.push(Box { x0: win.x0 + z.px(MARK_BAR), x1: win.x1 - z.px(12), y0: y, y1 })
+                    mark_boxes.push(Box { x0: x0 + z.px(MARK_BAR), x1: x1 - z.px(12), y0: y, y1 })
                     marked = true
-                } else if span_box(m, from, to, win.x0 + code_x, code.advance, z.px(MARK_PAD), y, y1) is .Some(b) {
+                } else if span_box(m, from, to, x0 + code_x, code.advance, z.px(MARK_PAD), y, y1) is .Some(b) {
                     mark_boxes.push(b)
                     marked = true
                 }
             }
-            for m in shot.redactions {
+            let pin_x = x0 + z.px(MARK_BAR) + z.px(PIN_GAP)
+            for (note, m) in pins {
+                if m.line != number || told.contains((note, number)) { continue }
+                if !m.whole && (m.from >= to || m.to <= from) { continue }
+                let _ = told.insert((note, number))
+                // A run of whole lines is one place.
+                if m.whole && told.contains((note, number - 1)) { continue }
+                pinned.push(Pin { note, x: pin_x, y0: y, y1 })
+                pin_x += z.px(PIN) + z.px(PIN_GAP)
+            }
+            for m in redactions {
                 if m.line != number { continue }
                 redacted = true
-                if span_box(m, from, to, win.x0 + code_x, code.advance, z.px(MARK_PAD), y, y1) is .Some(b) { redact_boxes.push(b) }
+                if span_box(m, from, to, x0 + code_x, code.advance, z.px(MARK_PAD), y, y1) is .Some(b) { redact_boxes.push(b) }
             }
         }
         placed.push(Placed { row: r, y0: y, y1, marked, redacted, change })
         y = y1
     }
-    let marks = joined(move mark_boxes)
-    let redactions = joined(move redact_boxes)
+    Pane {
+        source: move source, hidden: move redactions, head: move head, rows: move placed,
+        marks: joined(move mark_boxes), redactions: joined(move redact_boxes), pins: move pinned, visible, top, bottom: y, x0, x1, gutter, code_x,
+    }
+}
 
-    // The footnote and the caption sit under the window: they are about the picture, not in it.
-    let outer_w = width + margin * 2
-    let note = if shot.footnote { footnote(source, shown, redactions.len()) } else { "" }
-    let caption = wrap_words(shot.caption, ((width - z.px(GUTTER_LEFT) * 2) / code.advance).to_u64())
-    let note_h = if note.is_empty() { 0 } else { small.ascent + small.descent + z.px(16) }
-    let caption_h = if caption.len() == 0 { 0 } else { caption.len().to_i64() * line_h + z.px(12) }
-    let outer_h = margin * 2 + bar + height + note_h + caption_h
-    if outer_h > MAX_HEIGHT {
-        fail bad_input("the image would be ${outer_h}px tall, past the ${MAX_HEIGHT}px a browser opens", "Draw fewer lines with `-n <from>-<to>`, or only the marked ones with `-m \"<text>\" -c 4`")
-    }
-    if outer_h > 8000 { warnings.push("the image is ${outer_h}px tall: --lines or --context would make it readable") }
+/// Boxes drawn around marks.
+pub fn Drawing.marks(d: Drawing) -> u64 {
+    let n: u64 = 0
+    for p in d.panes { n += p.marks.len() }
+    n
+}
 
-    let d = Drawing {
-        width: outer_w.to_u64(), height: outer_h.to_u64(), marks: move marks, redactions: move redactions, warnings: move warnings,
-        source: move source, shot: move shot, rows: move placed, code: move code, small: move small, icons: move icons,
-        win, bar, gutter, code_x, line_h, tab_chrome, note: move note, note_h, caption: move caption, z, margin, tab_h, overhang: 0,
+/// Boxes drawn over hidden text.
+pub fn Drawing.redactions(d: Drawing) -> u64 {
+    let n: u64 = 0
+    for p in d.panes { n += p.redactions.len() }
+    n
+}
+
+/// The pane that reaches furthest down. The rows of all of them start at the same height.
+priv fn Drawing.longest(d: Drawing) -> view Pane {
+    let best: u64 = 0
+    for i in 0..d.panes.len() {
+        if d.panes[i].rows[d.panes[i].rows.len() - 1].y1 > d.panes[best].rows[d.panes[best].rows.len() - 1].y1 { best = i }
     }
-    if d.shot.ligatures { d.join_signs(fonts) }
-    if d.shot.theme.bold | d.shot.theme.italic != 0 { d.dress(fonts) }
-    d.load_glyphs(fonts)?
-    if d.source.invisible > 0 {
-        d.warnings.push("${d.source.invisible} invisible characters (bidi controls, zero-width, control codes) are not drawn")
-    }
-    move d
+    d.panes[best]
 }
 
 /// Whether `code` is a sign that code fonts join with others.
@@ -331,51 +567,55 @@ priv fn Drawing.join_signs(mut d: Drawing, fonts: Fonts) {
         return
     }
     let known: Map<str, Vec<u64>> = Map.new()
-    let changes: Vec<(u64, u64, u32)> = []
-    for p in d.rows {
-        let .Text { line, from, to } = p.row else { continue }
-        let l = d.source.lines[line]
-        // The first column of a diff is not code.
-        let at = if from == 0 && d.source.language == "diff" { std.num.min(1, to) } else { from }
-        while at < to {
-            let tone = l.cells[at].tone
-            let run: str = ""
-            let end = at
-            // A hidden sign must not show in the shape of its neighbors, so it ends the run.
-            while end < to && is_sign(l.cells[end].code) && l.cells[end].tone == tone && !(p.redacted && is_redacted(d.shot.redactions, l.number, end)) {
-                if std.text.Char.check(l.cells[end].code) is .Some(c) { run.push_char(c) }
-                end += 1
-            }
-            if end - at >= 2 {
-                let style = fonts.style(d.shot.theme, tone)
-                let font = fonts.styled(style)
-                let key = "$style $run"
-                if !known.contains(key) {
-                    let gids: Vec<u64> = [font.glyph_index(c) ?? 0 for c in run.chars()]
-                    ligatures[(style >> 24).to_u64()].apply(font, mut gids)
-                    known.insert(key.clone(), move gids)
+    for k in 0..d.panes.len() {
+        let changes: Vec<(u64, u64, u32)> = []
+        for p in d.panes[k].rows {
+            let .Text { line, from, to } = p.row else { continue }
+            let l = d.panes[k].source.lines[line]
+            // The first column of a diff is not code.
+            let at = if from == 0 && d.panes[k].source.language == "diff" { std.num.min(1, to) } else { from }
+            while at < to {
+                let tone = l.cells[at].tone
+                let run: str = ""
+                let end = at
+                // A hidden sign must not show in the shape of its neighbors, so it ends the run.
+                while end < to && is_sign(l.cells[end].code) && l.cells[end].tone == tone && !(p.redacted && is_redacted(d.panes[k].hidden, l.number, end)) {
+                    if std.text.Char.check(l.cells[end].code) is .Some(c) { run.push_char(c) }
+                    end += 1
                 }
-                if known.get_view(key) is .Some(gids) {
-                    for i in 0..gids.len() {
-                        if font.glyph_index(l.cells[at + i].code) != .Some(gids[i]) { changes.push((line, at + i, JOINED + gids[i].to_u32())) }
+                if end - at >= 2 {
+                    let style = fonts.style(d.shot.theme, tone)
+                    let font = fonts.styled(style)
+                    let key = "$style $run"
+                    if !known.contains(key) {
+                        let gids: Vec<u64> = [font.glyph_index(c) ?? 0 for c in run.chars()]
+                        ligatures[(style >> 24).to_u64()].apply(font, mut gids)
+                        known.insert(key.clone(), move gids)
+                    }
+                    if known.get_view(key) is .Some(gids) {
+                        for i in 0..gids.len() {
+                            if font.glyph_index(l.cells[at + i].code) != .Some(gids[i]) { changes.push((line, at + i, JOINED + gids[i].to_u32())) }
+                        }
                     }
                 }
+                at = std.num.max(end, at + 1)
             }
-            at = std.num.max(end, at + 1)
         }
+        for c in changes { d.panes[k].source.lines[c.0].cells[c.1].code = c.2 }
     }
-    for c in changes { d.source.lines[c.0].cells[c.1].code = c.2 }
 }
 
 /// Asks for bold and italics where the theme has them.
 priv fn Drawing.dress(mut d: Drawing, fonts: Fonts) {
-    for p in d.rows {
-        let .Text { line, from, to } = p.row else { continue }
-        for i in from..to {
-            let cell = d.source.lines[line].cells[i]
-            if cell.code == ' ' || cell.code == REST { continue }
-            let style = fonts.style(d.shot.theme, cell.tone)
-            if style != 0 && glyph_in(fonts.styled(style), cell.code) is .Some(_) { d.source.lines[line].cells[i].code = cell.code + style }
+    for k in 0..d.panes.len() {
+        for p in d.panes[k].rows {
+            let .Text { line, from, to } = p.row else { continue }
+            for i in from..to {
+                let cell = d.panes[k].source.lines[line].cells[i]
+                if cell.code == ' ' || cell.code == REST { continue }
+                let style = fonts.style(d.shot.theme, cell.tone)
+                if style != 0 && glyph_in(fonts.styled(style), cell.code) is .Some(_) { d.panes[k].source.lines[line].cells[i].code = cell.code + style }
+            }
         }
     }
 }
@@ -391,24 +631,35 @@ priv fn Drawing.load_glyphs(mut d: Drawing, fonts: Fonts) fails { Failure } {
     for text in d.caption { d.code.load_text(fonts, text) }
     d.small.load_text(fonts, "…")
     d.small.load_text(fonts, d.note)
+    if d.notes.len() > 0 { d.small.load_text(fonts, "0123456789") }
+    for n in d.notes { for text in n { d.code.load_text(fonts, text) } }
     if d.shot.window { d.small.load_text(fonts, d.shot.title) }
     let last: u32 = ' '
     let seen: Set<u32> = Set.new()
-    for p in d.rows {
-        match p.row {
-            .Gap(n) => d.small.load_text(fonts, gap_label(n)),
-            .Text { line, from, to } => {
-                let l = d.source.lines[line]
-                for i in from..to {
-                    let code = l.cells[i].code
-                    if code == ' ' || code == REST || code == last || seen.contains(code) { continue }
-                    if p.redacted && is_redacted(d.shot.redactions, l.number, i) { continue }
-                    last = code
-                    let _ = seen.insert(code)
-                    if !d.code.load(fonts, code) { d.warnings.push("no font here has U+${hex(code)}: it is drawn as a box") }
-                    let (top, bottom) = d.code.extent(code)
-                    let base = d.code.baseline(0, d.line_h)
-                    d.overhang = std.num.max(d.overhang, std.num.max(0 - base - top, base + bottom - d.line_h))
+    for pane in d.panes {
+        if pane.head is .Some(h) {
+            d.code.load_text(fonts, h.title)
+            d.small.load_text(fonts, h.badge)
+            d.small.load_text(fonts, h.detail)
+        }
+        for p in pane.rows {
+            match p.row {
+                .Gap(n) => d.small.load_text(fonts, gap_label(n)),
+                .Cut(n) => d.small.load_text(fonts, cut_label(n)),
+                .Fold { from, to } => d.small.load_text(fonts, "${fold_label(pane.source, from, to)}+0123456789"),
+                .Text { line, from, to } => {
+                    let l = pane.source.lines[line]
+                    for i in from..to {
+                        let code = l.cells[i].code
+                        if code == ' ' || code == REST || code == last || seen.contains(code) { continue }
+                        if p.redacted && is_redacted(pane.hidden, l.number, i) { continue }
+                        last = code
+                        let _ = seen.insert(code)
+                        if !d.code.load(fonts, code) { d.warnings.push("no font here has U+${hex(code)}: it is drawn as a box") }
+                        let (top, bottom) = d.code.extent(code)
+                        let base = d.code.baseline(0, d.line_h)
+                        d.overhang = std.num.max(d.overhang, std.num.max(0 - base - top, base + bottom - d.line_h))
+                    }
                 }
             }
         }
@@ -430,26 +681,34 @@ priv fn Drawing.paint_on(d: Drawing, mut c: paint.Canvas, ground: Option<paint.R
 /// Paints a picture band by band.
 priv struct Painter {
     ground: Option<paint.Rgb>
-    /// From `steady` to the last row of code, the window is the same on every row of pixels: it is
+    /// From `steady` to `settled`, where the last row of code ends, the window is the same on every row of pixels: it is
     /// painted once here and copied.
     backdrop: paint.Canvas
     steady: i64
+    settled: i64
     band: paint.Canvas
 }
 
 priv fn Painter.new(d: Drawing, ground: Option<paint.Rgb>) -> Painter {
     let backdrop = paint.Canvas.new(d.width, 0, paint.BLACK)
     // The deep shadow takes longer to settle.
-    let steady = std.num.max(d.rows[0].y0, if d.is_deep() { d.win.y0 + d.z.px(DROP) * 2 + d.z.px(CORNER) } else { 0 })
+    let steady = std.num.max(d.panes[0].rows[0].y0, if d.is_deep() { d.win.y0 + d.z.px(DROP) * 2 + d.z.px(CORNER) } else { 0 })
     backdrop.move_down(steady, 1)
     let _ = d.frame(mut backdrop, ground)
-    Painter { ground, steady, backdrop: move backdrop, band: paint.Canvas.new(d.width, 0, paint.BLACK) }
+    let rows = d.longest().rows
+    Painter { ground, steady, settled: rows[rows.len() - 1].y1, backdrop: move backdrop, band: paint.Canvas.new(d.width, 0, paint.BLACK) }
+}
+
+/// Whether rows `y..to` hold part of the head of a pane under another.
+priv fn Drawing.crosses_head(d: Drawing, y: i64, to: i64) -> bool {
+    for p in d.panes { if p.top > d.panes[0].top && to > p.top - d.z.px(DIVIDER) && y < p.top + d.tab_h { return true } }
+    false
 }
 
 priv fn Painter.paint(mut p: Painter, d: Drawing, y: i64, to: i64) {
     p.band.move_down(y, (to - y).to_u64())
     // Around a photo no two rows are the same.
-    if y < p.steady || to > d.rows[d.rows.len() - 1].y1 || d.shot.page is .Photo(_) {
+    if y < p.steady || to > p.settled || d.shot.page is .Photo(_) || d.crosses_head(y, to) {
         d.paint_on(mut p.band, p.ground)
         return
     }
@@ -470,7 +729,7 @@ pub fn Drawing.png(d: Drawing) -> Vec<u8> {
 /// The picture as a lossless WebP file, about a third the size of the PNG.
 pub fn Drawing.webp(d: Drawing) -> Vec<u8> fails { Failure } {
     if d.width > flatwebp.MAX_SIDE || d.height > flatwebp.MAX_SIDE {
-        fail bad_input("the image would be ${d.height}px tall, and a WebP holds ${flatwebp.MAX_SIDE}px", "Write a .png, or draw fewer lines with `-n <from>-<to>`")
+        fail bad_input("the image would be ${d.height}px tall, and a WebP holds ${flatwebp.MAX_SIDE}px", "Write a .png, or draw fewer lines with ${lines_option(d.panes[0].head is .Some(_))}")
     }
     let e = if d.is_clear() { flatwebp.Encoder.with_alpha(d.width, d.height) } else { flatwebp.Encoder.new(d.width, d.height) }
     d.each_band({ px => e.rows(px) })
@@ -479,6 +738,9 @@ pub fn Drawing.webp(d: Drawing) -> Vec<u8> fails { Failure } {
 
 /// Whether the page has room for the deeper shadow.
 priv fn Drawing.is_deep(d: Drawing) -> bool { d.shot.shadow && d.margin >= d.z.px(56) }
+
+/// Whether the panes go one under another.
+fn Drawing.is_stacked(d: Drawing) -> bool { d.panes.len() > 1 && d.panes[1].top > d.panes[0].top }
 
 priv fn Drawing.is_clear(d: Drawing) -> bool { d.shot.page is .Clear }
 
@@ -491,16 +753,22 @@ priv fn Drawing.each_band(d: Drawing, take: ([u32]) -> ()) {
     let merged: Vec<u32> = []
 
     let end = d.height.to_i64()
-    let first = d.rows[0].y0
+    // The rows of the longest pane, or of all of them when they are one under another.
+    let rows: Vec<(i64, i64)> = []
+    if d.is_stacked() {
+        for p in d.panes { for r in p.rows { rows.push((r.y0, r.y1)) } }
+    } else {
+        for r in d.longest().rows { rows.push((r.y0, r.y1)) }
+    }
     let y: i64 = 0
     let next: u64 = 0
     while y < end {
-        // One band per row, so a glyph never straddles two.
-        let to = if next < d.rows.len() && y == d.rows[next].y0 {
+        // One band per row, so that few glyphs straddle two.
+        let to = if next < rows.len() && y == rows[next].0 {
             next += 1
-            d.rows[next - 1].y1
+            rows[next - 1].1
         } else {
-            std.num.min(y + BAND, if y < first { first } else { end })
+            std.num.min(y + BAND, if next < rows.len() { rows[next].0 } else { end })
         }
         for i in 0..painters.len() { painters[i].paint(d, y, to) }
         if clear {
@@ -554,38 +822,48 @@ priv fn Drawing.frame(d: Drawing, mut c: paint.Canvas, ground: Option<paint.Rgb>
     let oy = win.y0 + d.bar
     if d.shot.window && c.shows(win.y0, oy) { d.window_bar(mut c) }
     if d.shot.tab && c.shows(oy, oy + d.tab_h) { d.tab_bar(mut c, oy) }
-    if d.shot.numbers { c.fill(rect(win.x0 + d.gutter, oy + d.tab_h, win.x0 + d.gutter + z.px(1), win.y1), t.gutter_rule, 1.0) }
+    for p in d.panes {
+        if p.head is .Some(h) && c.shows(p.top, p.top + d.tab_h) { d.head_bar(mut c, p, h) }
+        if d.shot.numbers { c.fill(rect(p.x0 + p.gutter, p.top + d.tab_h, p.x0 + p.gutter + z.px(1), p.bottom), t.gutter_rule, 1.0) }
+        if p.x0 > win.x0 { c.fill(rect(p.x0 - z.px(DIVIDER), oy, p.x0, win.y1), t.border, 1.0) }
+        if p.top > oy { c.fill(rect(p.x0, p.top - z.px(DIVIDER), p.x1, p.top), t.border, 1.0) }
+    }
     move under
 }
 
 /// The code, its marks and its redactions.
 priv fn Drawing.content(d: Drawing, mut c: paint.Canvas) {
+    for p in d.panes { d.pane_content(mut c, p) }
+}
+
+priv fn Drawing.pane_content(d: Drawing, mut c: paint.Canvas, pane: Pane) {
     let t = d.shot.theme
-    let win = d.win
     let z = d.z
-    let code_left = if d.shot.numbers { win.x0 + d.gutter + z.px(1) } else { win.x0 }
+    let code_left = if d.shot.numbers { pane.x0 + pane.gutter + z.px(1) } else { pane.x0 }
     let mark_corner = z.f(MARK_CORNER)
-    for p in d.rows {
+    for p in pane.rows {
         if !p.marked || !c.shows(p.y0, p.y1) { continue }
-        c.fill(rect(code_left, p.y0, win.x1, p.y1), t.mark, 0.05)
-        c.fill(rect(win.x0, p.y0, code_left - z.px(1), p.y1), t.mark, 0.16)
-        c.fill(rect(win.x0, p.y0, win.x0 + z.px(MARK_BAR), p.y1), t.mark, 1.0)
+        c.fill(rect(code_left, p.y0, pane.x1, p.y1), t.mark, 0.05)
+        c.fill(rect(pane.x0, p.y0, code_left - z.px(1), p.y1), t.mark, 0.16)
+        c.fill(rect(pane.x0, p.y0, pane.x0 + z.px(MARK_BAR), p.y1), t.mark, 1.0)
     }
-    for b in d.marks {
+    for b in pane.marks {
         if c.shows(b.y0, b.y1) { c.fill_rounded(rect(b.x0, b.y0, b.x1, b.y1), mark_corner, t.mark_fill, 1.0) }
     }
 
-    let diff = d.source.language == "diff"
-    let number_x = win.x0 + d.gutter - z.px(GUTTER_RIGHT)
-    for p in d.rows {
+    let diff = pane.source.language == "diff"
+    let number_x = pane.x0 + pane.gutter - z.px(GUTTER_RIGHT)
+    for p in pane.rows {
         if !c.shows(p.y0 - d.overhang, p.y1 + d.overhang) { continue }
         match p.row {
-            .Gap(n) => d.gap_row(mut c, p.y0, n),
+            .Gap(n) => d.gap_row(mut c, pane, p.y0, gap_label(n)),
+            .Cut(n) => d.gap_row(mut c, pane, p.y0, cut_label(n)),
+            .Fold { from, to } => d.gap_row(mut c, pane, p.y0, d.fold_text(pane, from, to)),
             .Text { line, from, to } => {
-                let l = d.source.lines[line]
+                let l = pane.source.lines[line]
                 let fade = if d.shot.focus && !p.marked { FADE } else { 0.0 }
                 let wash: Option<paint.Rgb> = match p.change { .Added => .Some(t.added), .Deleted => .Some(t.deleted), .None => .None }
-                if wash is .Some(w) && !p.marked { c.fill(rect(code_left, p.y0, win.x1, p.y1), w, 0.12) }
+                if wash is .Some(w) && !p.marked { c.fill(rect(code_left, p.y0, pane.x1, p.y1), w, 0.12) }
                 let base = d.code.baseline(p.y0, d.line_h)
                 if !d.shot.numbers {
                     // Nothing to write on the left.
@@ -597,28 +875,46 @@ priv fn Drawing.content(d: Drawing, mut c: paint.Canvas) {
                 }
                 // A diff has its signs in the text.
                 if wash is .Some(w) && !diff && from == 0 {
-                    d.code.draw(mut c, if p.change is .Added { "+" } else { "-" }, win.x0 + d.code_x - d.code.advance * 3 / 2, base, w)
+                    d.code.draw(mut c, if p.change is .Added { "+" } else { "-" }, pane.x0 + pane.code_x - d.code.advance * 3 / 2, base, w)
                 }
                 for i in from..to {
                     let cell = l.cells[i]
                     // A hidden character is never drawn, not even under its box.
-                    if cell.code == ' ' || cell.code == REST || (p.redacted && is_redacted(d.shot.redactions, l.number, i)) { continue }
+                    if cell.code == ' ' || cell.code == REST || (p.redacted && is_redacted(pane.hidden, l.number, i)) { continue }
                     let ink = if fade > 0.0 { paint.mix(t.ink(cell.tone), t.background, fade) } else { t.ink(cell.tone) }
-                    d.code.draw_any(mut c, cell.code, win.x0 + d.code_x + (i - from).to_i64() * d.code.advance, base, ink, t.background, fade)
+                    d.code.draw_any(mut c, cell.code, pane.x0 + pane.code_x + (i - from).to_i64() * d.code.advance, base, ink, t.background, fade)
                 }
             }
         }
     }
 
-    for b in d.marks {
+    for b in pane.marks {
         if c.shows(b.y0, b.y1) { c.stroke_rounded(rect(b.x0, b.y0, b.x1, b.y1), mark_corner, z.f(MARK_BORDER), t.mark) }
     }
-    for b in d.redactions {
+    for p in pane.pins {
+        if c.shows(p.y0, p.y1) { d.draw_pin(mut c, p.note, p.x, p.y0, p.y1) }
+    }
+    for b in pane.redactions {
         if !c.shows(b.y0, b.y1) { continue }
         let box = rect(b.x0, b.y0 + z.px(5), b.x1, b.y1 - z.px(5))
         c.fill_rounded(box, mark_corner, paint.BLACK, 1.0)
         c.stroke_rounded(box, mark_corner, z.f(1), t.border)
     }
+}
+
+/// The disc of a note: its box, what it says and where, and the color of the letters.
+fn Drawing.pin(d: Drawing, note: u64, x: i64, y0: i64, y1: i64) -> (paint.Rect, str, i64, i64, paint.Rgb) {
+    let side = d.z.px(PIN)
+    let top = y0 + (y1 - y0 - side) / 2
+    let text = "$note"
+    let left = x + (side - d.small.width(text)) / 2
+    (rect(x, top, x + side, top + side), move text, left, d.small.baseline(top, side), paint.readable(paint.WHITE, d.shot.theme.mark))
+}
+
+priv fn Drawing.draw_pin(d: Drawing, mut c: paint.Canvas, note: u64, x: i64, y0: i64, y1: i64) {
+    let (shape, text, left, base, ink) = d.pin(note, x, y0, y1)
+    c.fill_rounded(shape, shape.height().to_f64() / 2.0, d.shot.theme.mark, 1.0)
+    d.small.draw(mut c, text, left, base, ink)
 }
 
 /// `ink` as text under the window, where it has to be read on the page.
@@ -648,11 +944,39 @@ priv fn Drawing.below(d: Drawing, mut c: paint.Canvas) {
         d.code.draw(mut c, text, x, d.code.baseline(y, d.line_h), d.page_ink(t.title))
         y += d.line_h
     }
+    if d.caption.len() > 0 { y += d.z.px(12) }
+    for i in 0..d.notes.len() {
+        if c.shows(y, y + d.line_h) { d.draw_pin(mut c, i + 1, x, y, y + d.line_h) }
+        for text in d.notes[i] {
+            d.code.draw(mut c, text, x + d.z.px(PIN + CODE_GAP), d.code.baseline(y, d.line_h), d.page_ink(t.title))
+            y += d.line_h
+        }
+    }
 }
 
 fn gap_label(hidden: u64) -> str {
     let s = if hidden == 1 { "" } else { "s" }
     "··· $hidden line$s skipped"
+}
+
+/// The names of the headers in lines `from..to`, which are not in sight.
+fn fold_label(source: Source, from: u64, to: u64) -> str { fold_names(source, from, to, to - from) }
+
+/// The same with only the first `named` names.
+priv fn fold_names(source: Source, from: u64, to: u64, named: u64) -> str {
+    let count = "··· ${to - from} headers"
+    if named == 0 { return count }
+    let names = [source.lines[i].text.split(":")[0].clone() for i in from..from + named]
+    let rest = to - from - named
+    if rest > 0 { names.push("+$rest") }
+    "$count: ${std.text.join(names, ", ")}"
+}
+
+/// As many names as fit in the pane.
+fn Drawing.fold_text(d: Drawing, pane: Pane, from: u64, to: u64) -> str {
+    let named = to - from
+    while named > 0 && d.small.width(fold_names(pane.source, from, to, named)) > pane.x1 - pane.x0 - d.z.px(GUTTER_LEFT) * 2 { named -= 1 }
+    fold_names(pane.source, from, to, named)
 }
 
 priv fn hex(v: u32) -> str {
@@ -711,6 +1035,57 @@ priv fn Drawing.tab_bar(d: Drawing, mut c: paint.Canvas, oy: i64) {
     d.icons.draw_char(mut c, CLOSE, ox + tab_w - z.px(TAB_PAD) - d.icons.advance, base, t.line_number)
 }
 
+/// A pill in a head, ready to draw.
+struct Badge { shape: paint.Rect, fill: paint.Rgb, line: paint.Rgb, ink: paint.Rgb, text_x: i64, base: i64 }
+
+/// Where the title of a head starts.
+fn Drawing.head_x(d: Drawing, pane: Pane) -> i64 { pane.x0 + d.z.px(GUTTER_LEFT) }
+
+/// The pill of a head in the bar that starts at `oy`, or `.None` when it has nothing to say or no room.
+fn Drawing.badge(d: Drawing, pane: Pane, h: Head, oy: i64) -> Option<Badge> {
+    if h.badge.is_empty() { return .None }
+    let t = d.shot.theme
+    let pad = d.z.px(BADGE_PAD)
+    let height = d.small.ascent + d.small.descent + d.z.px(8)
+    let x0 = d.head_x(pane) + d.code.width(h.title) + d.z.px(BADGE_GAP)
+    let y0 = oy + (d.tab_h - height) / 2
+    let shape = rect(x0, y0, x0 + d.small.width(h.badge) + pad * 2, y0 + height)
+    if shape.x1 > pane.x1 { return .None }
+    let line = match h.mood {
+        .Neutral => t.accent,
+        .Good => paint.rgb(0x3fb950),
+        .Caution => paint.rgb(0xd29922),
+        .Bad => t.mark,
+    }
+    let fill = paint.mix(t.tab_bar, line, 0.2)
+    .Some(Badge { shape, fill, line, ink: paint.readable(paint.mix(t.title, line, 0.25), fill), text_x: x0 + pad, base: d.small.baseline(y0, height) })
+}
+
+/// What follows the pill of a head, cut to fit, and where it starts.
+fn Drawing.detail(d: Drawing, pane: Pane, h: Head) -> (str, i64) {
+    let after = if d.badge(pane, h, pane.top) is .Some(b) { b.shape.x1 } else { d.head_x(pane) + d.code.width(h.title) }
+    let x = after + d.z.px(BADGE_GAP)
+    let room = pane.x1 - d.z.px(GUTTER_LEFT) - x
+    (if h.detail.is_empty() || room < d.small.advance * 8 { "" } else { d.small.fit_text(h.detail, room) }, x)
+}
+
+/// What a pane is, above it.
+priv fn Drawing.head_bar(d: Drawing, mut c: paint.Canvas, pane: Pane, h: Head) {
+    let t = d.shot.theme
+    let oy = pane.top
+    c.fill(rect(pane.x0, oy, pane.x1, oy + d.tab_h), t.tab_bar, 1.0)
+    c.fill(rect(pane.x0, oy + d.tab_h - d.z.px(1), pane.x1, oy + d.tab_h), t.border, 1.0)
+    d.code.draw(mut c, h.title, d.head_x(pane), d.code.baseline(oy, d.tab_h), t.title)
+    if d.badge(pane, h, oy) is .Some(b) {
+        let round = b.shape.height().to_f64() / 2.0
+        c.fill_rounded(b.shape, round, b.fill, 1.0)
+        c.stroke_rounded(b.shape, round, d.z.f(1), b.line)
+        d.small.draw(mut c, h.badge, b.text_x, b.base, b.ink)
+    }
+    let (text, x) = d.detail(pane, h)
+    d.small.draw(mut c, text, x, d.small.baseline(oy, d.tab_h), paint.readable(t.title, t.tab_bar))
+}
+
 /// The window's title, cut to fit, and where it starts. Room on each side for the lights keeps it centred.
 fn Drawing.window_title(d: Drawing) -> (str, i64) {
     let name = d.small.fit_text(d.shot.title, d.win.width() - d.z.px(200))
@@ -736,14 +1111,14 @@ priv fn Drawing.window_bar(d: Drawing, mut c: paint.Canvas) {
 
 const LIGHTS: [u32; 3] = [0xff5f57, 0xfebc2e, 0x28c840]
 
-priv fn Drawing.gap_row(d: Drawing, mut c: paint.Canvas, y: i64, hidden: u64) {
+priv fn Drawing.gap_row(d: Drawing, mut c: paint.Canvas, pane: Pane, y: i64, text: str) {
     let t = d.shot.theme
-    let ox = d.win.x0
+    let ox = pane.x0
     let line = d.z.px(1)
     let h = d.z.px(GAP_ROW)
-    c.fill(rect(ox, y, d.win.x1, y + h), t.gap, 1.0)
-    c.fill(rect(ox, y, d.win.x1, y + line), t.gutter_rule, 1.0)
-    c.fill(rect(ox, y + h - line, d.win.x1, y + h), t.gutter_rule, 1.0)
-    let label = gap_label(hidden)
-    d.small.draw(mut c, label, ox + (d.win.width() - d.small.width(label)) / 2, d.small.baseline(y, h), paint.readable(t.line_number, t.gap))
+    c.fill(rect(ox, y, pane.x1, y + h), t.gap, 1.0)
+    c.fill(rect(ox, y, pane.x1, y + line), t.gutter_rule, 1.0)
+    c.fill(rect(ox, y + h - line, pane.x1, y + h), t.gutter_rule, 1.0)
+    let label = d.small.fit_text(text, pane.x1 - pane.x0 - d.z.px(GUTTER_LEFT) * 2)
+    d.small.draw(mut c, label, ox + ((pane.x1 - pane.x0) - d.small.width(label)) / 2, d.small.baseline(y, h), paint.readable(t.line_number, t.gap))
 }

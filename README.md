@@ -5,9 +5,8 @@ libraries to install: a 60-line file takes 14 ms and 5 MB of memory.
 
 ![A TypeScript function on a sunset gradient](docs/images/gradient.png)
 
-It boxes the lines you talk about, blacks out secrets, colors diffs in the language of each file, and
-writes PNG, WebP, SVG or straight to the clipboard. It is written in [Blood](https://blood-lang.org), from
-[packages](#packages) you can use in your own programs.
+It boxes the lines you talk about, blacks out secrets, colors diffs in the language of each file, explains
+HTTP exchanges step by step, and writes PNG, WebP, SVG or straight to the clipboard. It is written in [Blood](https://blood-lang.org), from [packages](#packages) you can use in your own programs.
 
 ## Install
 
@@ -33,7 +32,7 @@ git diff | bloodshot - --window -b ocean --copy                 # a diff, on the
 git show HEAD:main.go | bloodshot - -t main.go -n 1-40          # standard input
 ```
 
-`--help` lists every option, `--list-themes` the 23 themes and `--list-languages` the 125 languages.
+`--help` lists every option, `--list-themes` the 24 themes and `--list-languages` the 126 languages.
 With no arguments, `bloodshot` lists the code in the current folder and what to do with it.
 
 <p>
@@ -82,6 +81,56 @@ In Vim or Neovim, select some lines and run:
 `--copy` uses `wl-copy` on Wayland, `xclip` on X11, and what macOS and WSL come with.
 `bloodshot --completions zsh` prints completions for zsh; bash and fish work too.
 
+## HTTP requests and responses
+
+```sh
+bloodshot http capture.http -o http.png \
+  -L "Any customer can become an administrator" \
+  --note 'session=ana => Ana signs in as a customer' \
+  --note 'request:"role" => She adds a field that the form does not have' \
+  --note 'response:"role": "admin" => The server stores it'
+
+bloodshot http -r request.http -s response.http -m access_token -o http.png   # a file for each
+curl -si https://example.com | bloodshot http - -o http.png                   # either one alone
+```
+
+![A request and its response with three numbered marks, explained in order under the picture](docs/images/http.png)
+
+The messages are plain text, as proxies and `curl -i` write them. The picture is made to be understood without
+the text around it:
+
+- Each `--note 'PLACE => TEXT'` marks a place with a number and explains it below. The place is a text, or
+  `request:` or `response:` and then a text, lines (`response:8-9`) or columns (`response:8:3-20`).
+- The bar on top says the method, the address, the status and the type of the answer.
+- Header names are always written `Like-This`, with a space after the colon, whatever case they came in: for HTTP
+  they are the same. A line that is not a valid header stays as it came, with a warning.
+- JSON in one long line is indented. `--raw` leaves it as it came.
+- Runs of routine headers, such as `Accept` or `Date`, fold into a row with their names. In a body of more than
+  30 lines, only the marks, the lines around them and the ones that hold them stay. Very long lines, as in
+  minified HTML, are cut around the marks. `--full` shows everything.
+- The response goes under the request when side by side would be too wide to read in a page. `--layout` decides
+  otherwise.
+
+`-m`, `--hr` and `--hs` mark without a number, and `--nr` and `--ns` choose the lines of each side. Lines count
+as they are drawn, after indenting.
+
+For agents, the answer has the exchange in one line and where each note landed. `--text http.md` also writes the
+same evidence as Markdown, with the same lines, marks and notes:
+
+```
+image: http.png
+size: 1612x1190
+text: http.md
+summary: PATCH shop.example.com/api/v2/users/1042 → 200 OK
+request: 11 of 18 lines
+response: 15 of 19 lines
+marks: 3
+notes[3]{note,message,line,text}:
+  "1",request,"10",session=ana
+  "2",request,"17","\"role\""
+  "3",response,"17","\"role\": \"admin\""
+```
+
 ## Compared with others
 
 Median of 15 runs and peak memory for the usual picture of each tool with line numbers (Ryzen 5 7600,
@@ -105,6 +154,8 @@ a photograph as the background, bloodshot takes 63 ms and 13 MB, and silicon 261
 | Box columns or a text | yes | whole lines | yes | no | whole lines | no |
 | Black out secrets | yes | no | yes | no | no | no |
 | PNG, WebP, SVG | all | PNG | PNG | PNG | PNG, SVG | all |
+| HTTP request and response | yes | no | yes | no | no | no |
+| Numbered explanations | HTTP | no | no | no | no | no |
 | Picture as background | yes | yes | no | no | no | no |
 | Clipboard | yes | yes | no | yes | yes | no |
 | Output of terminal programs | no | no | no | no | yes | yes |
@@ -159,7 +210,7 @@ There is no session hook: bloodshot has no state worth adding to every conversat
 | [`huffman`](pkg/huffman) | Makes Huffman codes and writes bits, for encoders | |
 | [`truetype`](pkg/truetype) | Reads TrueType and OpenType fonts and draws their glyphs, ligatures included | |
 | [`paint`](pkg/paint) | Draws rounded shapes, shadows, gradients, masks and pictures on a CPU canvas | |
-| [`codelex`](pkg/codelex) | Highlights 125 languages, line by line | Blood's `syntax` |
+| [`codelex`](pkg/codelex) | Highlights 126 languages, line by line | Blood's `syntax` |
 | [`jetbrains_mono`](pkg/jetbrains_mono) | JetBrains Mono Regular, Bold and Italic, built into the program | |
 
 None of them needs a capability or C code. Add one with its folder:
@@ -180,6 +231,8 @@ blood pkg add github:tachote/bloodshot@v0.1.0 --name flatpng --path pkg/flatpng
 - There is no shaping beyond ligatures: Arabic and Indic scripts, and emoji made of several others, come
   out in pieces.
 - Marks and redactions match within one line. Columns count characters after tabs become spaces.
+- `bloodshot http` does not decode bodies: decompress them first, as `curl --compressed` does. A secret written
+  in another way, such as percent-encoded or in Base64, needs a redaction of its own.
 - A `--redact` value stays in your shell history. `--redact-re` can match it without spelling it out.
 
 ## Develop

@@ -56,7 +56,7 @@ test "CSS: selectors, properties and values" {
 test "every language survives awkward input" {
     let nasty = "\"\n'\n`\n/*\n*/ é中 \\\n<!--\n<a b='\n>'\n$$\n@\n#\n:\n{\n}\n---\n- - x: |\n   y\n```js\nlet\n```\n0x.e+\n[\n=\n&\n\"\\"
     for l in languages() { let _ = shown(l, nasty) }
-    assert languages().len() == 125
+    assert languages().len() == 126
 }
 
 test "names, paths and shebangs resolve" {
@@ -67,4 +67,22 @@ test "names, paths and shebangs resolve" {
     assert from_path("LICENSE") == .None
     assert from_shebang("#!/usr/bin/env python3") == .Some("python")
     assert from_shebang("#!/bin/bash -e") == .Some("shell")
+}
+
+test "HTTP: the first line, the headers and a body in the language they name" {
+    assert shown("http", "POST /a?x=1&y HTTP/1.1\nContent-Type: application/x-www-form-urlencoded\nCookie: s=1; t=a=b\n\nu=ana&p=") == "Keyword:POST Variable:x StringLit:1 Keyword:Content-Type Keyword:Cookie Variable:s StringLit:1 Variable:t StringLit:a=b Variable:u StringLit:ana Variable:p"
+    assert shown("http", "HTTP/2 404\nSet-Cookie: s=1; Path=/\nAuthorization: Basic eA==\n folded: x") == "Number:404 Keyword:Set-Cookie Variable:s StringLit:1 Keyword:Authorization Variable:Basic StringLit:eA=="
+    assert shown("http", ":method: GET\n:path: /") == "Keyword::method Keyword::path"
+    let json = shown("json", "{\"a\": 1}")
+    for kind in ["Content-Type: application/problem+json; charset=utf-8", "X: y"] {
+        assert shown("http", "HTTP/1.1 200 OK\n$kind\n\n{\"a\": 1}").ends_with(json)
+    }
+    assert !shown("http", "HTTP/1.1 200 OK\nContent-Type: text/plain\n\n{\"a\": 1}").ends_with(json)
+}
+
+test "HTTP: another message can follow a body" {
+    assert shown("http", "GET / HTTP/1.1\n\n{\nHTTP/1.1 200 OK\nA: b").ends_with("Number:200 Keyword:A")
+    assert shown("http", "GET /\n\n### next\nPUT /b") == "Keyword:GET Comment:### next Keyword:PUT"
+    assert is_status_line("HTTP/2 200") && !is_status_line("HTTP/1.1 20") && !is_status_line("HTTP/1.1 2000")
+    assert is_request_line("GET /a HTTP/1.1") && !is_request_line("GET /a b") && !is_request_line("Host: x") && !is_request_line("")
 }

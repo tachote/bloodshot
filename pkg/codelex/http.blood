@@ -1,0 +1,144 @@
+namespace codelex
+
+/// An HTTP message: its first line, its headers and then a body in the language its `Content-Type` names.
+/// The body gets a highlighter of its own, which replaces this one.
+priv fn http_line(mut h: Highlighter, line: str, mut out: Vec<syntax.Span>) {
+    let d: [u8] = line
+    match h.state {
+        .Head => {
+            if line.trim().is_empty() { h.state = .Await } else { header_line(mut h, line, mut out) }
+        }
+        .Await => {
+            if line.trim().is_empty() { return }
+            if opens_message(line) {
+                h = Highlighter.new("http")
+                return http_line(mut h, line, mut out)
+            }
+            h = Highlighter.new(if h.body.is_empty() { guess_body(line) } else { h.body })
+            h.message = true
+            h.line(line, mut out)
+        }
+        _ => {
+            if line.trim().is_empty() { return }
+            if d[0] == '#' { return emit(mut out, 0, d.len(), .Comment) }
+            h.state = .Head
+            if !start_line(line, mut out) { header_line(mut h, line, mut out) }
+        }
+    }
+}
+
+/// Whether `line` starts another message after a body: a status line, or the `###` of a file of requests.
+priv fn opens_message(line: str) -> bool { line.starts_with("###") || is_status_line(line) }
+
+/// Whether `line` is the first one of a response, such as `HTTP/1.1 200 OK`.
+pub fn is_status_line(line: str) -> bool {
+    let d: [u8] = line
+    if !starts_at(d, 0, "HTTP/") || d.len() < 6 || !is_digit(d[5]) { return false }
+    let at = skip_space(d, find_at(d, 0, " "))
+    at + 3 <= d.len() && is_digit(d[at]) && is_digit(d[at + 1]) && is_digit(d[at + 2]) && (at + 3 == d.len() || is_space(d[at + 3]))
+}
+
+/// Whether `line` is the first one of a request, such as `GET /users HTTP/1.1`.
+pub fn is_request_line(line: str) -> bool {
+    let d: [u8] = line
+    let method = method_end(d)
+    let target = skip_space(d, method)
+    if method == 0 || target == method || target >= d.len() { return false }
+    let version = skip_space(d, find_at(d, target, " "))
+    version >= d.len() || starts_at(d, version, "HTTP/")
+}
+
+/// Where the method that starts the line ends, or 0 when there is none.
+priv fn method_end(d: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < d.len() && (is_upper(d[i]) || (i > 0 && (d[i] == '-' || d[i] == '_'))) { i += 1 }
+    i
+}
+
+priv fn start_line(line: str, mut out: Vec<syntax.Span>) -> bool {
+    let d: [u8] = line
+    if is_status_line(line) {
+        let version = find_at(d, 0, " ")
+        let code = skip_space(d, version)
+        emit(mut out, 0, version, .Operator)
+        emit(mut out, code, code + 3, .Number)
+        return true
+    }
+    if !is_request_line(line) { return false }
+    let method = method_end(d)
+    let target = skip_space(d, method)
+    let end = find_at(d, target, " ")
+    emit(mut out, 0, method, .Keyword)
+    let query = std.num.min(find_at(d, target, "?"), end)
+    if query < end {
+        emit(mut out, query, query + 1, .Operator)
+        pairs(d, query + 1, end, '&', mut out)
+    }
+    emit(mut out, skip_space(d, end), d.len(), .Operator)
+    true
+}
+
+/// `name: value`. The name of an HTTP/2 pseudo-header, such as `:method`, starts with a colon.
+priv fn header_line(mut h: Highlighter, line: str, mut out: Vec<syntax.Span>) {
+    let d: [u8] = line
+    let colon = find_at(d, 1, ":")
+    // The rest of a folded header, or something else.
+    if colon >= d.len() || is_space(d[0]) { return }
+    emit(mut out, 0, colon, .Keyword)
+    emit(mut out, colon, colon + 1, .Operator)
+    let from = skip_space(d, colon + 1)
+    match line[0..colon].clone().ascii_lower_str() {
+        "content-type" => h.body = language_of_media(line[from..]),
+        "cookie" => pairs(d, from, d.len(), ';', mut out),
+        // Only the first pair is the cookie: the others say how to keep it.
+        "set-cookie" => pairs(d, from, find_at(d, from, ";"), ';', mut out),
+        "authorization" | "proxy-authorization" => {
+            let scheme = find_at(d, from, " ")
+            if scheme < d.len() {
+                emit(mut out, from, scheme, .Variable)
+                emit(mut out, skip_space(d, scheme), d.len(), .StringLit)
+            } else {
+                emit(mut out, from, d.len(), .StringLit)
+            }
+        }
+        _ => (),
+    }
+}
+
+/// `name=value` as many times as `between` separates them, in bytes `from..to`.
+priv fn pairs(d: [u8], from: u64, to: u64, between: u8, mut out: Vec<syntax.Span>) {
+    let at = from
+    while at < to {
+        let end = at
+        while end < to && d[end] != between { end += 1 }
+        let first = std.num.min(skip_space(d, at), end)
+        let equals = first
+        while equals < end && d[equals] != '=' { equals += 1 }
+        if equals < end {
+            emit(mut out, first, equals, .Variable)
+            emit(mut out, equals, equals + 1, .Operator)
+            emit(mut out, equals + 1, end, .StringLit)
+        }
+        if end < to { emit(mut out, end, end + 1, .Operator) }
+        at = end + 1
+    }
+}
+
+/// The language of a `Content-Type`, `form` for the fields of a form.
+priv fn language_of_media(value: str) -> str {
+    let kind: str = value.split(";")[0].trim().clone().ascii_lower_str()
+    if kind == "application/x-www-form-urlencoded" { return "form" }
+    for (tail, language) in [("json", "json"), ("html", "html"), ("xml", "xml"), ("javascript", "javascript"), ("ecmascript", "javascript"), ("css", "css"), ("yaml", "yaml"), ("graphql", "graphql"), ("markdown", "markdown")] {
+        if kind.ends_with(tail) { return language.clone() }
+    }
+    "text"
+}
+
+/// The language of a body that no header declares, by its first line.
+priv fn guess_body(line: str) -> str {
+    let text = line.trim()
+    if text.starts_with("{") || text.starts_with("[") { return "json" }
+    if text.starts_with("<") { return "html" }
+    if text.contains("=") && !text.contains(" ") { return "form" }
+    "text"
+}

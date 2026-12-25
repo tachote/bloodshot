@@ -1,0 +1,359 @@
+namespace bloodshot
+
+// What makes an HTTP exchange easy to follow: bodies one can read, no routine headers, notes in order, and the same
+// evidence as text.
+
+/// A body of one line longer than this is indented.
+const LONG_BODY: u64 = 60
+/// A body with more lines than this is cut to what matters.
+const TALL_BODY: u64 = 30
+/// Lines kept around each mark of a body that is cut.
+priv const AROUND: u64 = 3
+
+/// An explanation of a place in one of the messages, or in both.
+pub struct Note {
+    /// Whether it is in the request, or `.None` to look in both.
+    pub request: Option<bool>
+    /// A text, or after `request:` or `response:` also a line spec.
+    pub place: str
+    pub text: str
+}
+
+/// Reads `role=admin => The client picks its role`. The last arrow counts, so that the place can have others.
+pub fn Note.parse(spec: str) -> Note fails { Failure } {
+    let example = "Write the place, an arrow and the explanation: `--note 'role=admin => The client picks its role'`. The place is a text, or lines such as response:8"
+    let parts = spec.split(" => ")
+    if parts.len() < 2 { fail usage("--note `$spec` has no ` => `", example) }
+    let text = parts[parts.len() - 1].trim().clone()
+    let place = spec[0..spec.len() - parts[parts.len() - 1].len() - 4].trim().clone()
+    let request: Option<bool> = .None
+    for (name, which) in [("request:", true), ("response:", false)] {
+        if place.starts_with(name) {
+            request = .Some(which)
+            place = place[name.len()..].trim().clone()
+            break
+        }
+    }
+    if text.is_empty() || place.is_empty() { fail usage("--note `$spec` lacks the place or the explanation", example) }
+    Note { request, place: move place, text: clean(text).0 }
+}
+
+priv fn is_line_spec(text: str) -> bool {
+    for c in text.chars() { if !(c >= '0' && c <= '9') && c != ',' && c != '-' && c != ':' { return false } }
+    !text.starts_with("-") && !text.starts_with(":")
+}
+
+/// Where the note is in each source. `requests` says which of them are requests.
+pub fn Note.find(n: Note, sources: [Source], requests: [bool]) -> Vec<Vec<Region>> fails { Failure } {
+    let place = as_drawn(n.place, sources)
+    let out: Vec<Vec<Region>> = []
+    let count: u64 = 0
+    for i in 0..sources.len() {
+        let wanted = n.request is .None || n.request == .Some(requests[i])
+        let found: Vec<Region> = if !wanted { [] } else if n.request is .Some(_) && is_line_spec(n.place) { parse_regions(n.place, sources[i])? } else { find_text(place, sources[i], false) }
+        count += found.len()
+        out.push(move found)
+    }
+    if count == 0 {
+        fail bad_input("--note `${n.place}` is not in the messages", "Text matches exactly, within one line of the picture: a long JSON body is indented first, unless --raw is there. `--text <file>.md` writes the lines to see them")
+    }
+    move out
+}
+
+/// `message` with its body indented when that is JSON in one long line, and whether it was. Only the space between
+/// tokens changes.
+pub fn tidy(message: str) -> (str, bool) {
+    let lines = message.split("\n")
+    let at: u64 = 0
+    while at < lines.len() && lines[at].trim().is_empty() { at += 1 }
+    while at < lines.len() && !lines[at].trim().is_empty() { at += 1 }
+    let head = at
+    while at < lines.len() && lines[at].trim().is_empty() { at += 1 }
+    if at + 1 != lines.len() || lines[at].len() <= LONG_BODY { return (message.clone(), false) }
+    let body = indented(lines[at].trim()) ?? { return (message.clone(), false) }
+    let out = std.text.join([lines[i].clone() for i in 0..head], "\n")
+    ("$out\n\n$body", true)
+}
+
+/// `text`, or how [[tidy]] or [[with_proper_headers]] write it when it only is in `sources` that way: `"a":1` turns
+/// into `"a": 1`, and `x-role` into `X-Role`.
+pub fn as_drawn(text: str, sources: [Source]) -> str {
+    for way in [text.clone(), text.replace("\": ", "\":").replace("\":", "\": "), proper(text)] {
+        if sources.any({ s => find_text(way, s, false).len() > 0 }) { return way.clone() }
+    }
+    text.clone()
+}
+
+/// The name in `line` when it is a header as RFC 9110 and 9112 want it: a token, and a colon right after.
+priv fn header_name(line: str) -> Option<str> {
+    let end = line.find(":") ?? { return .None }
+    if end == 0 { return .None }
+    for i in 0..end {
+        if !line.is_char_boundary(i) || !line.is_char_boundary(i + 1) { return .None }
+        let c = line[i..i + 1]
+        let b: [u8] = c
+        let letter = (b[0] >= 'a' && b[0] <= 'z') || (b[0] >= 'A' && b[0] <= 'Z') || (b[0] >= '0' && b[0] <= '9')
+        if !letter && !"!#$%&'*+-.^_`|~".contains("$c") { return .None }
+    }
+    .Some(line[0..end].clone())
+}
+
+/// `content-type` as `Content-Type`: each word starts with a capital and goes on in lower case.
+fn proper_name(name: str) -> str {
+    let words = [w.clone().ascii_lower_str() for w in name.split("-")]
+    std.text.join([if w.is_empty() { "" } else { "${w[0..1].clone().ascii_upper_str()}${w[1..]}" } for w in words], "-")
+}
+
+/// `text` as a header, `Name: value`, or as the name of one.
+fn proper(text: str) -> str {
+    if text.contains(":") {
+        let name = header_name(text) ?? { return text.clone() }
+        return "${proper_name(name)}: ${text[name.len() + 1..].trim()}".trim_end().clone()
+    }
+    if header_name("$text:") is .Some(name) { proper_name(name) } else { text.clone() }
+}
+
+/// `message` with its headers written `Name: value`, and the lines among them that are not headers, which stay as they
+/// came: a malformed one may be the finding. The pseudo-headers of HTTP/2, such as `:path`, are in lower case.
+pub fn with_proper_headers(message: str) -> (str, Vec<u64>) {
+    let out: Vec<str> = []
+    let wrong: Vec<u64> = []
+    let started = false
+    let ended = false
+    for line in message.split("\n") {
+        let blank = line.trim().is_empty()
+        if started && blank { ended = true }
+        let opens = !started && !blank
+        if opens { started = true }
+        let special = blank || is_pseudo(line) || line.starts_with(":status:") || line.starts_with(":protocol:")
+        if ended || special || (opens && (codelex.is_request_line(line.trim()) || codelex.is_status_line(line.trim()))) {
+            out.push(line.clone())
+        } else if header_name(line) is .Some(_) {
+            out.push(proper(line))
+        } else {
+            out.push(line.clone())
+            if !opens { wrong.push(out.len()) }
+        }
+    }
+    (std.text.join(out, "\n"), move wrong)
+}
+
+/// JSON with a line per value, or `.None` when `text` does not look like JSON.
+priv fn indented(text: str) -> Option<str> {
+    let d: [u8] = text
+    if d.len() == 0 || (d[0] != '{' && d[0] != '[') { return .None }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let open: Vec<u8> = []
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        // Something after the end is not JSON.
+        if i > 0 && open.len() == 0 { return .None }
+        if c == '"' {
+            let from = i
+            i += 1
+            while i < d.len() && d[i] != '"' { i += if d[i] == '\\' { 2 } else { 1 } }
+            if i >= d.len() { return .None }
+            i += 1
+            out.push_str(text[from..i])
+            continue
+        }
+        i += 1
+        if c == ' ' || c == '\t' {
+            // Space between two values without a comma would join them.
+            let next = i
+            while next < d.len() && (d[next] == ' ' || d[next] == '\t') { next += 1 }
+            if next < d.len() && is_word(d[next]) && i > 1 && is_word(d[i - 2]) { return .None }
+            continue
+        }
+        match c {
+            '{' | '[' => {
+                out.push_byte(c)
+                let next = i
+                while next < d.len() && (d[next] == ' ' || d[next] == '\t') { next += 1 }
+                let close: u8 = if c == '{' { '}' } else { ']' }
+                if next < d.len() && d[next] == close {
+                    out.push_byte(close)
+                    i = next + 1
+                    if open.len() == 0 && i < d.len() { return .None }
+                } else {
+                    open.push(close)
+                    new_line(mut out, open.len())
+                }
+            }
+            '}' | ']' => {
+                if open.len() == 0 || open[open.len() - 1] != c { return .None }
+                open.truncate(open.len() - 1)
+                new_line(mut out, open.len())
+                out.push_byte(c)
+            }
+            ',' => {
+                out.push_byte(c)
+                new_line(mut out, open.len())
+            }
+            ':' => out.push_str(": "),
+            _ => out.push_byte(c),
+        }
+    }
+    if open.len() > 0 { return .None }
+    (try out.to_str()).ok()
+}
+
+priv fn is_word(c: u8) -> bool { c > ' ' && c != ',' && c != ':' && c != '{' && c != '}' && c != '[' && c != ']' }
+
+priv fn new_line(mut out: std.bytes.Bytes, depth: u64) {
+    out.push_byte('\n')
+    for _ in 0..depth { out.push_str("  ") }
+}
+
+/// Headers that every client or server sends and that say nothing about the case. Those that a finding may be about,
+/// such as `Server` or the security ones, are not here.
+priv const ROUTINE: [str; 24] = [
+    "accept", "accept-encoding", "accept-language", "accept-ranges", "alt-svc", "cf-cache-status", "cf-ray", "connection", "date", "dnt", "etag", "keep-alive",
+    "last-modified", "nel", "pragma", "priority", "report-to", "reporting-endpoints", "server-timing", "te", "upgrade-insecure-requests", "user-agent", "x-request-id", "x-runtime",
+]
+
+priv fn is_named(name: str) -> bool {
+    for r in ROUTINE { if r == name { return true } }
+    false
+}
+
+priv fn is_routine(line: str) -> bool {
+    if !line.contains(":") { return false }
+    let name = line.split(":")[0].trim().clone().ascii_lower_str()
+    name.starts_with("sec-ch-") || name.starts_with("sec-fetch-") || is_named(name)
+}
+
+priv fn touches(regions: [Region], line: u64) -> bool { regions.any({ r => r.line == line }) }
+
+/// The lines that make the case: no run of routine headers and, in a tall body, what is marked, the lines around it
+/// and those that hold it. A body without marks keeps its start.
+pub fn essential(source: Source, marks: [Region], hidden: [Region]) -> Vec<Shown> {
+    let lines = source.lines.view_of()
+    let out: Vec<Shown> = []
+    let at: u64 = 0
+    while at < lines.len() && !lines[at].text.trim().is_empty() {
+        let end = at
+        while end > 0 && end < lines.len() && is_routine(lines[end].text) && !touches(marks, lines[end].number) && !touches(hidden, lines[end].number) { end += 1 }
+        if end - at >= 2 {
+            out.push(.Fold { from: at, to: end })
+            at = end
+        } else {
+            out.push(.Line(at))
+            at += 1
+        }
+    }
+    let body = at
+    while body < lines.len() && lines[body].text.trim().is_empty() { body += 1 }
+    for i in at..body { out.push(.Line(i)) }
+
+    let keep: Vec<bool> = Vec.filled(lines.len(), false)
+    let marked = false
+    for i in body..lines.len() {
+        if !touches(marks, lines[i].number) { continue }
+        marked = true
+        for k in std.num.max(body, i - std.num.min(i, AROUND))..std.num.min(lines.len(), i + AROUND + 1) { keep[k] = true }
+        // Up through the lines that hold it, each less indented than the last.
+        let depth = depth_of(lines[i].text)
+        let k = i
+        while k > body && depth > 0 {
+            k -= 1
+            if lines[k].text.trim().is_empty() || depth_of(lines[k].text) >= depth { continue }
+            depth = depth_of(lines[k].text)
+            keep[k] = true
+        }
+    }
+    let whole = lines.len() - body <= TALL_BODY
+    let gap: u64 = 0
+    for i in body..lines.len() {
+        if whole || keep[i] || (!marked && i < body + TALL_BODY) {
+            // A line takes little more room than saying that it is missing.
+            if gap == 1 { out.push(.Line(i - 1)) } else if gap > 1 { out.push(.Gap(gap)) }
+            gap = 0
+            out.push(.Line(i))
+        } else { gap += 1 }
+    }
+    if gap == 1 { out.push(.Line(lines.len() - 1)) } else if gap > 1 { out.push(.Gap(gap)) }
+    move out
+}
+
+priv fn depth_of(text: str) -> u64 { text.len() - text.trim_start().len() }
+
+/// Cells `from..to` of a line as the picture shows them: what is hidden there is hidden here.
+pub fn in_sight(line: Line, from: u64, to: u64, hidden: [Region]) -> str {
+    let out: str = ""
+    for i in from..to {
+        let code = line.cells[i].code
+        if code == REST { continue }
+        if is_redacted(hidden, line.number, i) { out.push("█") } else if std.text.Char.check(code) is .Some(c) { out.push_char(c) }
+    }
+    move out
+}
+
+/// A place that a note talks about.
+@derive(std.Json)
+pub struct Place { pub note: u64, pub message: str, pub line: u64, pub text: str, pub says: str }
+
+/// Text between enough backticks, for Markdown.
+priv fn quoted(text: str) -> str {
+    let ticks = fence(text, 1)
+    if ticks.len() == 1 { "`$text`" } else { "$ticks $text $ticks" }
+}
+
+/// More backticks than `text` has together, and at least `least`.
+priv fn fence(text: str, least: u64) -> str {
+    let most: u64 = 0
+    let run: u64 = 0
+    for c in text.chars() {
+        run = if c == '`' { run + 1 } else { 0 }
+        most = std.num.max(most, run)
+    }
+    let out: str = ""
+    for _ in 0..std.num.max(least, most + 1) { out.push("`") }
+    move out
+}
+
+/// One message as Markdown: the lines in the picture, with their numbers and a `>` on those with a mark.
+priv fn message_text(part: Part) -> str {
+    let digits = "${part.source.lines.len()}".len()
+    let code: str = ""
+    for s in part.shown {
+        match s {
+            .Line(i) => {
+                let l = part.source.lines[i]
+                let number = "${l.number}"
+                code.push(if touches(part.marks, l.number) { "> " } else { "  " })
+                for _ in number.len()..digits { code.push(" ") }
+                let text: str = ""
+                let from: u64 = 0
+                for (start, end) in stretches(l, part.marks, part.cut) {
+                    if start > from { text.push(" [${cut_label(start - from)}] ") }
+                    text.push(in_sight(l, start, end, part.redactions))
+                    from = end
+                }
+                if from < l.cells.len() { text.push(" [${cut_label(l.cells.len() - from)}]") }
+                code.push("$number | $text".trim_end())
+                code.push("\n")
+            }
+            .Gap(n) => code.push("  ${gap_label(n)}\n"),
+            .Fold { from, to } => code.push("  ${fold_label(part.source, from, to)}\n"),
+        }
+    }
+    let ticks = fence(code, 3)
+    let title: str = if part.head is .Some(h) { h.title.clone() } else { "" }
+    "## $title\n\n${ticks}http\n$code$ticks\n"
+}
+
+/// The whole evidence as Markdown.
+pub fn markdown(summary: str, caption: str, notes: [Note], places: [Place], parts: [Part], remark: str) -> str {
+    let out = "# $summary\n\n"
+    if !caption.is_empty() { out.push("$caption\n\n") }
+    for i in 0..notes.len() {
+        out.push("${i + 1}. ${notes[i].text}\n")
+        for p in places { if p.note == i + 1 { out.push("   - ${p.message}, line ${p.line}: ${quoted(p.text)}\n") } }
+    }
+    if notes.len() > 0 { out.push("\n") }
+    out.push(std.text.join([message_text(p) for p in parts], "\n"))
+    if !remark.is_empty() { out.push("\n$remark.\n") }
+    move out
+}

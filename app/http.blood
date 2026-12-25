@@ -1,0 +1,400 @@
+namespace bloodshot
+
+const HTTP_ABOUT: str = "Draw an HTTP request beside its response"
+
+@derive(cli.Command)
+@cli.Command(
+    name: "bloodshot http", version: "0.1.0", about: "Draw an HTTP request and its response, or either one alone, as a PNG, a WebP or an SVG",
+    after_help: "Long JSON is indented, routine headers are folded and tall bodies are cut around the marks. Header names are written Like-This. --raw and --full undo it. Lines count as they are drawn.\n\nExamples:\n  bloodshot http capture.http --note 'role=admin => The client picks its role' --note 'response:\"role\" => The server obeys' -o http.png\n  bloodshot http -r request.http -s response.http -m access_token -o http.png --text http.md\n  curl -si https://example.com | bloodshot http - -o http.png",
+)
+pub struct HttpOptions {
+    @cli.Command(positional: true, value_name: "FILE", help: "A request, its response, or one after the other in the same file; - for standard input")
+    file: Option<str>
+    @cli.Command(section: "Messages", short: "r", value_name: "FILE", help: "File with the request, instead of FILE")
+    request: Option<str>
+    @cli.Command(section: "Messages", short: "s", value_name: "FILE", help: "File with the response, instead of FILE")
+    response: Option<str>
+    @cli.Command(section: "Lines and marks", value_name: "SPEC", help: "Lines of the request to include, such as 1,5,10-20")
+    nr: Option<str>
+    @cli.Command(section: "Lines and marks", value_name: "SPEC", help: "Lines of the response to include")
+    ns: Option<str>
+    @cli.Command(section: "Lines and marks", value_name: "SPEC", help: "Regions of the request to mark: 8, 8-9, or 8:20-45 for columns (repeatable)")
+    hr: Vec<str>
+    @cli.Command(section: "Lines and marks", value_name: "SPEC", help: "Regions of the response to mark (repeatable)")
+    hs: Vec<str>
+    @cli.Command(section: "Lines and marks", value_name: "'PLACE => TEXT'", help: "Mark PLACE with a number and explain it under the picture (repeatable, in the order of the story). PLACE is a text, or request:TEXT, response:TEXT, request:6, response:8:3-20")
+    note: Vec<str>
+    @cli.Command(section: "Lines and marks", help: "Show every header and the whole body, long lines included")
+    full: bool
+    @cli.Command(section: "Lines and marks", help: "Leave JSON as it was sent, without indenting it")
+    raw: bool
+    find: Find
+    @cli.Command(section: "Look", short: "T", value_name: "NAME", default: "burp", last_wins: true, help: "Color theme (see `bloodshot --list-themes`), or the .json file of a VS Code theme")
+    theme: str
+    look: Look
+    @cli.Command(section: "Look", value_name: "N", default: "90", last_wins: true, help: "Columns per row on each side, at least 20")
+    wrap_width: u64
+    @cli.Command(section: "Look", value_name: "HOW", default: "auto", last_wins: true, help: "beside, stacked, or auto: beside while it is narrow enough to read in a page")
+    layout: str
+    @cli.Command(section: "Output", value_name: "PATH", help: "Also write the evidence as Markdown: for agents, for search and to copy from")
+    text: Option<str>
+    out: Output
+}
+
+@derive(std.Json)
+pub struct HttpReport {
+    /// Empty when the picture only went to the clipboard.
+    output: str
+    written: bool
+    copied: bool
+    width: u64
+    height: u64
+    theme: str
+    /// The exchange in one line, also good as the picture's alternative text.
+    summary: str
+    request: Option<Extent>
+    response: Option<Extent>
+    marks: u64
+    notes: Vec<Place>
+    redactions: u64
+    /// The Markdown file, or empty.
+    text: str
+    warnings: Vec<str>
+    /// The file some options came from, or empty.
+    config: str
+}
+
+/// How much of a message is in the picture.
+@derive(Copy, std.Json)
+pub struct Extent { lines_shown: u64, lines_total: u64 }
+
+priv fn HttpReport.brief(r: HttpReport, o: HttpOptions) -> Reply {
+    let out = Reply.new()
+    if !r.output.is_empty() { out.text("image", r.output) }
+    if o.out.dry_run { out.flag("written", false) }
+    if r.copied { out.flag("copied", true) }
+    out.text("size", "${r.width}x${r.height}")
+    if !r.text.is_empty() { out.text("text", r.text) }
+    out.text("summary", r.summary)
+    if r.request is .Some(e) { out.text("request", "${e.lines_shown} of ${e.lines_total} lines") }
+    if r.response is .Some(e) { out.text("response", "${e.lines_shown} of ${e.lines_total} lines") }
+    if o.hr.len() + o.hs.len() + o.note.len() + o.find.mark.len() + o.find.mark_re.len() > 0 { out.number("marks", r.marks) }
+    if r.notes.len() > 0 { out.table("notes", ["note", "message", "line", "text"], [["${p.note}", p.message.clone(), "${p.line}", p.text.clone()] for p in r.notes]) }
+    if o.find.redact.len() + o.find.redact_re.len() > 0 { out.number("redactions", r.redactions) }
+    if !r.config.is_empty() { out.text("config", r.config) }
+    if r.warnings.len() > 0 { out.list("warnings", r.warnings.clone()) }
+    move out
+}
+
+/// A request, a response or both, as text.
+pub struct Exchange { pub request: Option<str>, pub response: Option<str> }
+
+/// Splits a capture where the response starts: at the first status line.
+pub fn Exchange.parse(text: str) -> Exchange fails { Failure } {
+    let lines = text.split("\n")
+    let cut: u64 = 0
+    while cut < lines.len() && !codelex.is_status_line(lines[cut]) { cut += 1 }
+    let before = joined_lines(lines, 0, cut)
+    let after = joined_lines(lines, cut, lines.len())
+    if after.is_empty() && !is_request(before) {
+        fail bad_input("there is no HTTP message in the input", "A request starts with a line such as `GET / HTTP/1.1`, and a response with one such as `HTTP/1.1 200 OK`. For anything else use --request and --response")
+    }
+    Exchange {
+        request: if before.trim().is_empty() { .None } else { .Some(move before) },
+        response: if after.is_empty() { .None } else { .Some(move after) },
+    }
+}
+
+priv fn joined_lines(lines: [str], from: u64, to: u64) -> str { std.text.join([lines[i].clone() for i in from..to], "\n") }
+
+/// The first line of `text` with something in it.
+priv fn opening(text: str) -> str {
+    for line in text.split("\n") {
+        if !line.trim().is_empty() { return line.trim().clone() }
+    }
+    ""
+}
+
+priv fn is_request(text: str) -> bool {
+    let first = opening(text)
+    codelex.is_request_line(first) || is_pseudo(first)
+}
+
+priv fn is_response(text: str) -> bool {
+    let first = opening(text)
+    codelex.is_status_line(first) || first.starts_with(":status:")
+}
+
+/// Whether `line` is a header that HTTP/2 has instead of a first line.
+fn is_pseudo(line: str) -> bool {
+    for name in [":method:", ":path:", ":authority:", ":scheme:"] { if line.starts_with(name) { return true } }
+    false
+}
+
+/// `text` without the blank lines at its end, which separate it from what came next.
+priv fn without_tail(text: str) -> str {
+    let lines = text.split("\n")
+    let n = lines.len()
+    while n > 1 && lines[n - 1].trim().is_empty() { n -= 1 }
+    joined_lines(lines, 0, n)
+}
+
+/// The bytes of `line` that a head repeats: the method of a request, or the status of a response.
+priv fn summary(line: str, request: bool) -> (u64, u64) {
+    for name in [":method:", ":status:"] {
+        if line.starts_with(name) { return (name.len() + (line.len() - name.len() - line[name.len()..].trim_start().len()), line.len()) }
+    }
+    let space = line.find(" ") ?? line.len()
+    if request { return if codelex.is_request_line(line) { (0, space) } else { (0, 0) } }
+    if !codelex.is_status_line(line) { return (0, 0) }
+    (space + (line.len() - space - line[space..].trim_start().len()), line.len())
+}
+
+/// The head of a message. It never repeats what `hidden` covers.
+priv fn head_of(source: Source, request: bool, hidden: [Region]) -> Head {
+    let badge: str = ""
+    for line in source.lines {
+        if line.text.trim().is_empty() { continue }
+        let (from, to) = summary(line.text, request)
+        let covered = false
+        for r in hidden {
+            // The start of the match does not count: --redact-keep may have moved it.
+            if r.line == line.number && r.from < line.cell_at(to) && r.to > line.cell_at(from) { covered = true }
+        }
+        if !covered { badge = line.text[from..to].trim().clone() }
+        break
+    }
+    let mood: Mood = if request || badge.is_empty() { .Neutral } else if badge.starts_with("2") { .Good } else if badge.starts_with("4") || badge.starts_with("5") { .Bad } else { .Caution }
+    if text_cells(badge) > 28 { badge = badge.split(" ")[0].clone() }
+    let detail = if request { target_of(source, hidden) } else { header(source, "content-type", hidden).split(";")[0].trim().clone() }
+    Head { detail: move detail, title: if request { "Request" } else { "Response" }, badge: move badge, mood }
+}
+
+/// The value of a header, or empty when it is not there or some of it is hidden.
+priv fn header(source: Source, name: str, hidden: [Region]) -> str {
+    for i in 0..source.lines.len() {
+        let line = source.lines[i]
+        if line.text.trim().is_empty() && i > 0 { break }
+        if line.text.len() <= name.len() || line.text[0..line.text.floor_char_boundary(name.len())].clone().ascii_lower_str() != name || !line.text[name.len()..].starts_with(":") { continue }
+        return if hidden.any({ r => r.line == line.number }) { "" } else { line.text[name.len() + 1..].trim().clone() }
+    }
+    ""
+}
+
+/// Host and path of a request, without its query. Empty when some of it is hidden.
+priv fn target_of(source: Source, hidden: [Region]) -> str {
+    let host = header(source, "host", hidden)
+    let path = header(source, ":path", hidden)
+    if host.is_empty() { host = header(source, ":authority", hidden) }
+    for line in source.lines {
+        if line.text.trim().is_empty() { continue }
+        if codelex.is_request_line(line.text) {
+            if hidden.any({ r => r.line == line.number }) { return "" }
+            let words = [w.clone() for w in line.text.split(" ") if !w.is_empty()]
+            path = words[1].clone()
+        }
+        break
+    }
+    path = path.split("?")[0].clone()
+    // The absolute form already names the host.
+    if path.contains("://") { return path[(path.find("://") ?? 0) + 3..].clone() }
+    if path.is_empty() || !path.starts_with("/") { path } else { "$host$path" }
+}
+
+/// The exchange in one line.
+priv fn summary_of(parts: [Part]) -> str {
+    let says: Vec<str> = []
+    for p in parts {
+        let .Some(h) = p.head else { continue }
+        let request = h.title == "Request"
+        let words: Vec<str> = []
+        if h.badge.is_empty() || (parts.len() == 1 && !request) { words.push(h.title.clone()) }
+        if !h.badge.is_empty() { words.push(h.badge.clone()) }
+        if request && !h.detail.is_empty() { words.push(h.detail.clone()) }
+        says.push(std.text.join(words, " "))
+    }
+    std.text.join(says, " → ")
+}
+
+/// Everything between the flags and the files: reads nothing and writes nothing. The text is the Markdown.
+pub fn capture_http(o: HttpOptions, exchange: Exchange, move theme: Theme, move page: Page, fonts: Fonts) -> (HttpReport, Drawing, str) fails { Failure } {
+    o.look.check()?
+    let layout: Layout = match o.layout {
+        "auto" => .Auto,
+        "beside" => .Beside,
+        "stacked" => .Stacked,
+        _ => fail usage("no layout `${o.layout}`", "Use auto, beside or stacked"),
+    }
+    let notes = [Note.parse(n)? for n in o.note]
+    let neat: Vec<str> = []
+    let warnings: Vec<str> = []
+    let sources: Vec<Source> = []
+    let marks: Vec<Vec<Region>> = []
+    // Per side: whether it is the request, and its lines to include.
+    let sides: Vec<(bool, str)> = []
+    for (request, text, regions, lines) in [(true, exchange.request.clone(), o.hr.clone(), o.nr.clone()), (false, exchange.response.clone(), o.hs.clone(), o.ns.clone())] {
+        let name = if request { "request" } else { "response" }
+        let letter = if request { "r" } else { "s" }
+        let message = text ?? {
+            if regions.len() > 0 || lines is .Some(_) { fail usage("--h$letter and --n$letter need a $name, and there is none", "Add it with `--$name <file>`") }
+            continue
+        }
+        if message.trim().is_empty() { fail bad_input("the $name is empty", "Pass a file that is not empty") }
+        if message.contains("\u{FFFD}") { warnings.push("part of the $name is not text, and is drawn as �: a compressed body has to be decoded first, as `curl --compressed` does") }
+        let (proper, wrong) = with_proper_headers(without_tail(message))
+        for line in wrong { warnings.push("line $line of the $name is not a valid header (RFC 9110), and is drawn as it came") }
+        let (body, changed) = if o.raw { (move proper, false) } else { tidy(proper) }
+        if changed { neat.push(name.clone()) }
+        let source = Source.read(body, "http", 1)
+        let found: Vec<Region> = []
+        for spec in regions {
+            let some = parse_regions(spec, source)?
+            if some.len() == 0 { fail bad_input("--h$letter $spec names nothing in the $name", "It has lines 1 to ${source.lines.len()}") }
+            found.append_move(move some)
+        }
+        marks.push(move found)
+        sources.push(move source)
+        sides.push((request, lines.clone() ?? ""))
+    }
+    if sources.len() == 0 { fail usage("no message to draw", "Add `-r <request>`, `-s <response>` or a file with both") }
+    let pins: Vec<Vec<(u64, Region)>> = [[] for _ in sources]
+    let requests: Vec<bool> = [s.0 for s in sides]
+    for n in 0..notes.len() {
+        let regions = notes[n].find(sources, requests)?
+        for i in 0..sources.len() {
+            for r in regions[i] {
+                pins[i].push((n + 1, r))
+                marks[i].push(r)
+            }
+        }
+    }
+    let texts = [n.text.clone() for n in notes]
+    texts.push(o.look.label.clone() ?? "")
+    let find = o.find.clone()
+    find.mark = [as_drawn(t, sources) for t in find.mark]
+    find.redact = [as_drawn(t, sources) for t in find.redact]
+    // The name of a header may be elsewhere too, in the case it came in.
+    for t in o.find.redact {
+        let other = proper(t)
+        if !find.redact.contains(other) && sources.view_of().any({ s => find_text(other, s, true).len() > 0 }) { find.redact.push(move other) }
+    }
+    let found = find.search(sources, move marks, texts, HTTP_OWN)?
+
+    let parts: Vec<Part> = []
+    let extents: Vec<Extent> = []
+    let places: Vec<Place> = []
+    let marked = false
+    let i: u64 = 0
+    for source in move sources {
+        let (request, spec) = sides[i].clone()
+        let marks = found.marks[i].clone()
+        let redactions = found.redactions[i].clone()
+        let pins = pins[i].clone()
+        i += 1
+        if marks.len() > 0 { marked = true }
+        // A side with nothing to stand around is shown as if there were no --context.
+        let context: Option<u64> = if marks.len() > 0 { o.find.context } else { .None }
+        let ranges = if spec.is_empty() { [] } else { parse_lines(spec)? }
+        let option = if request { "--nr" } else { "--ns" }
+        if context is .Some(_) && ranges.len() > 0 { fail usage("--context and $option both choose the lines of a side with marks", "Use only one of them") }
+        let chosen = ranges.len() > 0 || context is .Some(_) || o.full
+        let shown = if chosen { select(source, ranges, marks, context) } else { essential(source, marks, redactions) }
+        if shown.len() == 0 { fail bad_input("$option $spec names no line of the message", "It has lines 1 to ${source.lines.len()}") }
+        let lines_shown: u64 = 0
+        for s in shown {
+            let .Line(k) = s else { continue }
+            lines_shown += 1
+            let line = source.lines[k]
+            for (note, m) in pins {
+                if m.line != line.number { continue }
+                let text = in_sight(line, m.from, m.to, redactions).trim().clone()
+                if text.len() > 200 { text = "${text[0..text.floor_char_boundary(200)]}…" }
+                places.push(Place { note, message: if request { "request" } else { "response" }, line: m.line, text: move text, says: notes[note - 1].text.clone() })
+            }
+        }
+        extents.push(Extent { lines_shown, lines_total: source.lines.len() })
+        let head = head_of(source, request, redactions)
+        parts.push(Part { source: move source, shown: move shown, marks: move marks, redactions: move redactions, pins: move pins, cut: !o.full, head: .Some(move head) })
+    }
+    places.sort_by { a, b => a.note.cmp(b.note) }
+    for n in 1..notes.len() + 1 {
+        if !places.view_of().any({ p => p.note == n }) { warnings.push("note $n is outside the lines shown") }
+    }
+    let remark = if neat.len() > 0 { "JSON indented" } else { "" }
+    let summary = summary_of(parts)
+    let caption = clean(o.look.label ?? "").0
+    let text = if o.text is .Some(_) { markdown(summary, caption, notes, places, parts, remark) } else { "" }
+    let shot = Shot { focus: o.find.focus, wrap: .Some(o.wrap_width), notes: [n.text.clone() for n in notes], remark: move remark, layout, ..o.look.shot(summary, move theme, move page) }
+    let drawing = arrange(move parts, move shot, fonts)?
+    if marked && drawing.marks() == 0 { warnings.push("every mark is outside the lines shown") }
+    warnings.append_move(drawing.warnings.clone())
+    let report = HttpReport {
+        output: o.out.target(), written: o.out.writes(), copied: o.out.to_clipboard && !o.out.dry_run, width: drawing.width, height: drawing.height,
+        theme: o.theme.clone(), summary: move summary, notes: move places, text: if o.out.dry_run { "" } else { o.text.clone() ?? "" },
+        request: if sides[0].0 { .Some(extents[0]) } else { .None },
+        response: if sides[sides.len() - 1].0 { .None } else { .Some(extents[extents.len() - 1]) },
+        marks: drawing.marks(), redactions: drawing.redactions(), warnings: move warnings, config: "",
+    }
+    (move report, move drawing, move text)
+}
+
+/// The text of a message. A body can hold anything, so what is not UTF-8 becomes U+FFFD.
+priv fn read_message(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { Failure } { std.text.from_utf8_lossy(read_bytes(path)?) }
+
+/// The bytes to print. They are a picture only for `-o -`.
+fn run_http(o: HttpOptions, config: str) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure } {
+    let inputs: Vec<str> = []
+    if o.file is .Some(path) { inputs.push(path.clone()) }
+    if o.request is .Some(path) { inputs.push(path.clone()) }
+    if o.response is .Some(path) { inputs.push(path.clone()) }
+    if inputs.len() == 0 { fail usage("no message to draw", "Add `-r <request>`, `-s <response>` or a file with both, or - to read standard input") }
+    if o.file is .Some(_) && inputs.len() > 1 { fail usage("FILE already holds the request and the response", "Pass either FILE, or --request and --response") }
+    if inputs.len() == 2 && inputs[0] == "-" && inputs[1] == "-" { fail usage("the request and the response cannot both be standard input", "Pass one of them as a file, or both together as FILE: `bloodshot http -`") }
+    o.out.check(inputs)?
+    if o.text is .Some(path) {
+        if path == "-" { fail usage("--text needs a file", "Standard output has the answer: use `--text http.md`") }
+        for other in inputs { if same_file(other, path) { fail usage("--text would overwrite the input", "Pass another path, such as `--text http.md`") } }
+        let target = o.out.target()
+        if !target.is_empty() && same_file(target, path) { fail usage("--text and --output are the same file", "Pass another path, such as `--text http.md`") }
+    }
+    let exchange = if o.file is .Some(path) { Exchange.parse(read_message(path)?)? } else {
+        let request: Option<str> = if o.request is .Some(path) { .Some(read_message(path)?) } else { .None }
+        let response: Option<str> = if o.response is .Some(path) { .Some(read_message(path)?) } else { .None }
+        Exchange { request: move request, response: move response }
+    }
+    let odd: Vec<str> = []
+    if o.request is .Some(_) && exchange.request is .Some(text) {
+        if is_response(text) { fail bad_input("--request holds a response", "Pass it with --response") }
+        if !is_request(text) { odd.push("the request does not start with a line such as `GET / HTTP/1.1`") }
+    }
+    if o.response is .Some(_) && exchange.response is .Some(text) && !is_response(text) {
+        if is_request(text) { fail bad_input("--response holds a request", "Pass it with --request") }
+        odd.push("the response does not start with a line such as `HTTP/1.1 200 OK`")
+    }
+    let (theme, page, fonts) = o.look.read(o.theme, "${exchange.request ?? ""}${exchange.response ?? ""}${std.text.join(o.note, "")}")?
+    let (report, drawing, text) = capture_http(o, exchange, move theme, move page, fonts)?
+    report.config = config.clone()
+    report.warnings.append_move(move odd)
+    if o.text is .Some(path) && !o.out.dry_run {
+        std.sys.write_text(path, text) catch { _ => fail bad_input("cannot write `$path`", "Check that its folder exists and that you may write there") }
+    }
+    if o.out.deliver(drawing, fonts)? is .Some(picture) { return picture.clone() }
+    std.bytes.of_str(if o.out.json { "${std.json.encode(report)}\n" } else { report.brief(o).show(false) })
+}
+
+/// The options kept in a file that also mean something here, and whether there are any.
+fn http_args(kept: [str]) -> (Vec<str>, bool) {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < kept.len() {
+        let one: Vec<str> = [kept[i].clone()]
+        i += 1
+        while i < kept.len() && !kept[i].starts_with("--") {
+            one.push(kept[i].clone())
+            i += 1
+        }
+        if (try cli.parse<HttpOptions>(one.clone())).is_ok() { out.append_move(move one) }
+    }
+    let used = out.len() > 0
+    (move out, used)
+}

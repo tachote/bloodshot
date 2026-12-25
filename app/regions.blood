@@ -4,7 +4,7 @@ namespace bloodshot
 @derive(Copy, Eq, Show)
 pub struct Region { pub line: u64, pub from: u64, pub to: u64, pub whole: bool }
 
-priv const SPEC_HELP: str = "Use 5, 10-20 or 1,5,10-20. --highlight also takes columns: 15:3-9 is line 15, columns 3 to 9"
+priv const SPEC_HELP: str = "Use 5, 10-20 or 1,5,10-20. A mark also takes columns: 15:3-9 is line 15, columns 3 to 9"
 
 priv fn number(text: str, spec: str) -> u64 fails { Failure } {
     let n = std.num.parse_u64(text.trim()) catch { _ => fail usage("`$spec` is not a line spec", SPEC_HELP) }
@@ -86,9 +86,14 @@ pub fn find_pattern(pattern: str, source: Source) -> Vec<Region> fails { Failure
     move out
 }
 
-/// One row of the picture before wrapping: a line by its index, or a run of hidden lines.
+/// One row of the picture before wrapping: a line by its index, or what stands for lines out of sight.
 @derive(Copy, Eq, Show)
-pub enum Shown { Line(u64), Gap(u64) }
+pub enum Shown {
+    Line(u64)
+    Gap(u64)
+    /// Headers `from..to`, by index, that say nothing about the case.
+    Fold { from: u64, to: u64 }
+}
 
 /// The lines to draw. `context` keeps that many lines around each mark; otherwise `ranges` rules, and
 /// no ranges means everything.

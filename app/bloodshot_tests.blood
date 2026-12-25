@@ -14,7 +14,7 @@ priv fn shoot(o: Options, text: str) -> (Report, Drawing) fails { Failure } {
     let theme = theme_named(o.theme) ?? { fail usage("no such theme", "") }
     let fonts = Fonts.only(truetype.Font.parse(jetbrains_mono.regular() catch { _ => [] }) catch { _ => fail broken("font") })
     if theme.italic != 0 { fonts.italic = .Some(truetype.Font.parse(jetbrains_mono.italic() catch { _ => [] }) catch { _ => fail broken("font") }) }
-    capture(o, text, move theme, if o.background is .Some(spec) { parse_page(spec)? } else { .Theme }, fonts)?
+    capture(o, text, move theme, if o.look.background is .Some(spec) { parse_page(spec)? } else { .Theme }, fonts)?
 }
 
 /// What a command line prints, as text.
@@ -257,13 +257,13 @@ test "a font without usable letters is refused" {
 
 test "comments are in italics where the theme says so" {
     let slanted = drawn(["-l", "python", "-T", "tokyo-night"], "x = 1  # -> no日\n")?
-    let cells = slanted.source.lines[0].cells
+    let cells = slanted.panes[0].source.lines[0].cells
     assert cells[0].code == 'x' && cells[7].code == '#' + ITALIC
     // What the italic font lacks stays as it was.
     assert cells[14].code == 0x65E5
-    assert drawn(["-l", "python"], "x = 1  # no\n")?.source.lines[0].cells[7].code == '#'
+    assert drawn(["-l", "python"], "x = 1  # no\n")?.panes[0].source.lines[0].cells[7].code == '#'
     let joined = drawn(["-l", "python", "-T", "tokyo-night", "--ligatures"], "x = 1  # -> no\n")?
-    assert joined.source.lines[0].cells[10].code >= ITALIC + JOINED
+    assert joined.panes[0].source.lines[0].cells[10].code >= ITALIC + JOINED
 }
 
 test "backgrounds" {
@@ -324,12 +324,12 @@ test "a diff is colored in the language of each file" {
 test "signs join in a ligature, but never with a hidden one" {
     let plain = drawn(["-l", "go"], "a <- b\n")?
     let joined = drawn(["-l", "go", "--ligatures"], "a <- b\n")?
-    assert plain.source.lines[0].cells[2].code == '<'
-    assert joined.source.lines[0].cells[2].code >= JOINED && joined.width == plain.width
+    assert plain.panes[0].source.lines[0].cells[2].code == '<'
+    assert joined.panes[0].source.lines[0].cells[2].code >= JOINED && joined.width == plain.width
     let half = drawn(["-l", "go", "--ligatures", "--redact-re", "-"], "a <- b\n")?
-    assert half.source.lines[0].cells[2].code == '<'
+    assert half.panes[0].source.lines[0].cells[2].code == '<'
     // What was joined is text for whoever searches: marks are found before.
-    assert drawn(["-l", "go", "--ligatures", "-m", "<-"], "a <- b\n")?.marks.len() == 1
+    assert drawn(["-l", "go", "--ligatures", "-m", "<-"], "a <- b\n")?.marks() == 1
 }
 
 test "options that need something say so" {
@@ -400,4 +400,243 @@ test "a WebP file holds the picture, and a page can be a picture" {
         assert said(["a.py", "-b", "back.png", "-o", "b.svg"])?.1 == 0 && std.sys.Fs.read_text("b.svg")?.contains("data:image/png;base64,")
         assert said(["a.py", "-b", "none.png", "-o", "d.png"])?.1 == 1 && said(["a.py", "-b", "a.jpg"])?.1 == 1
     }
+}
+
+priv const CAPTURE: str = "POST /reset/QQQ?user=ana HTTP/1.1\r\nHost: a.example\r\nContent-Type: application/x-www-form-urlencoded\r\n\r\ntoken=QQQ&x=1\r\n\r\nHTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\n\r\n{\n  \"a\": 1,\n  \"b\": 2,\n  \"c\": 3,\n  \"admin\": true,\n  \"d\": 4\n}\r\n"
+
+priv fn shoot_http(args: Vec<str>, text: str) -> (HttpReport, Drawing) fails { Failure, cli.Usage } {
+    let o = cli.parse<HttpOptions>(args)?
+    let theme = theme_named(o.theme) ?? { fail usage("no such theme", "") }
+    let (report, drawing, _) = capture_http(o, Exchange.parse(text)?, move theme, if o.look.background is .Some(spec) { parse_page(spec)? } else { .Theme }, plain_font()?)?
+    (move report, move drawing)
+}
+
+priv fn plain_font() -> Fonts fails { Failure } {
+    Fonts.only(truetype.Font.parse(jetbrains_mono.regular() catch { _ => [] }) catch { _ => fail broken("font") })
+}
+
+priv fn http_status(args: Vec<str>, text: str) -> u8 fails { cli.Usage } {
+    try {
+        let _ = shoot_http(args, text)?
+        0
+    } catch {
+        Failure { status, .. } => status,
+        u => fail u,
+    }
+}
+
+test "a capture splits where the response starts, and each side keeps its own numbers" {
+    let (report, d) = shoot_http([], CAPTURE)?
+    assert d.panes.len() == 2
+    // The blank line between the messages belongs to neither.
+    assert report.request is .Some(r) && r.lines_total == 5
+    assert report.response is .Some(s) && s.lines_total == 10
+    assert d.panes[1].source.lines[0].number == 1
+    assert d.panes[0].head is .Some(a) && a.title == "Request" && a.badge == "POST"
+    assert d.panes[1].head is .Some(b) && b.badge == "403 Forbidden" && b.mood == .Bad
+    // The panes stand side by side and start level.
+    assert d.panes[1].x0 > d.panes[0].x1 && d.panes[0].rows[0].y0 == d.panes[1].rows[0].y0
+}
+
+test "either message can come alone, and HTTP/2 has no first line" {
+    let (one, d) = shoot_http([], "HTTP/2 204\nA: b\n")?
+    assert one.request is .None && d.panes.len() == 1 && d.panes[0].head is .Some(h) && h.badge == "204" && h.mood == .Good
+    let (two, e) = shoot_http([], ":method: GET\n:path: /x\n")?
+    assert two.response is .None && e.panes[0].head is .Some(g) && g.badge == "GET"
+    assert http_status([], "x = 1\n")? == 1
+}
+
+test "marks look on both sides, and context only trims a side with marks" {
+    let (report, d) = shoot_http(["-m", "admin", "-c", "1"], CAPTURE)?
+    assert report.marks == 1 && report.request is .Some(r) && r.lines_shown == 5
+    assert report.response is .Some(s) && s.lines_shown == 3
+    assert d.note == "response: 3 of 10 lines"
+    assert shoot_http(["--hr", "1:1-4", "--hs", "2", "--nr", "1-2"], CAPTURE)?.0.marks == 2
+    assert http_status(["-m", "nowhere"], CAPTURE)? == 1
+    assert http_status(["--hs", "99"], CAPTURE)? == 1 && http_status(["--ns", "99"], CAPTURE)? == 1
+    assert http_status(["-m", "admin", "-c", "1", "--ns", "2"], CAPTURE)? == 2
+    assert http_status(["--hs", "1"], "GET / HTTP/1.1\n")? == 2
+}
+
+test "a hidden value is on neither side of an exchange, nor in its heads" {
+    let (report, d) = shoot_http(["--redact", "QQQ"], CAPTURE)?
+    assert report.redactions == 2
+    // 81 is Q, which is nowhere else in the capture.
+    assert !d.svg(plain_font()?)?.contains("-81\"")
+    let other = shoot_http(["--redact", "ZZZ"], CAPTURE.replace("QQQ", "ZZZ"))?.1
+    assert d.png() == other.png()
+    for word in ["403", "Forbidden"] {
+        let hidden = shoot_http(["--redact", word.clone()], CAPTURE)?.1
+        assert hidden.panes[1].head is .Some(h) && h.badge.is_empty()
+        assert hidden.panes[0].head is .Some(g) && g.badge == "POST"
+    }
+    // Leaving a few characters in sight does not bring the whole back in the head.
+    let kept = shoot_http(["--redact", "Forbidden", "--redact-keep", "2"], CAPTURE)?.1
+    assert kept.panes[1].head is .Some(k) && k.badge.is_empty()
+    assert http_status(["--redact", "nowhere"], CAPTURE)? == 1
+    assert http_status(["--redact", "QQQ", "-L", "QQQ leaks"], CAPTURE)? == 1
+}
+
+test "an exchange painted in bands is the one painted whole" {
+    let cases: Vec<Vec<str>> = [
+        [],
+        ["-m", "admin", "-c", "1", "--hr", "1,5", "-b", "ocean", "-L", "a caption"],
+        // Gaps leave the rows of the two sides at different heights.
+        ["--nr", "1,3,5", "--ns", "1,4-9", "--redact", "QQQ", "--wrap-width", "20", "--scale", "1", "-T", "github-light", "--focus", "-m", "a"],
+        ["--layout", "stacked", "--note", "a => One", "--note", "response:2-4 => Two", "-b", "ocean", "-L", "a caption"],
+        ["--layout", "stacked", "-b", "none", "--no-line-numbers", "--scale", "3", "--note", "a => One"],
+    ]
+    for args in cases {
+        let (_, d) = shoot_http(args.clone(), CAPTURE)?
+        let whole = paint.Canvas.new(d.width, d.height, paint.WHITE)
+        d.paint(mut whole)
+        let back = image.decode(d.png(), image.Caps.default())?
+        for y in 0..d.height {
+            for x in 0..d.width {
+                let p = whole.at(x.to_i64(), y.to_i64())
+                let i = (y * d.width + x) * 4
+                // A page with nothing in it has no color to compare.
+                if back.pixels[i + 3] != 255 { continue }
+                assert back.pixels[i] == p.r && back.pixels[i + 1] == p.g && back.pixels[i + 2] == p.b
+            }
+        }
+    }
+}
+
+test "http reads its files, answers and refuses" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test } {
+        std.sys.write_text("q", "GET / HTTP/1.1\nHost: x\n\n")?
+        std.sys.write_text("s", "HTTP/1.1 200 OK\n\nhi\n")?
+        std.sys.write_text("both", CAPTURE)?
+        let (text, status) = said(["http", "-r", "q", "-s", "s", "-o", "h.png", "-m", "hi"])?
+        let picture = image.decode(std.sys.Fs.read("h.png")?, image.Caps.default())?
+        assert status == 0 && text == "image: h.png\nsize: ${picture.w}x${picture.h}\nsummary: GET x/ → 200 OK\nrequest: 2 of 2 lines\nresponse: 3 of 3 lines\nmarks: 1\n"
+        let (json, _) = said(["http", "both", "--dry-run", "--json"])?
+        assert json.contains("\"request\":{\"lines_shown\":5,\"lines_total\":5}") && json.contains("\"theme\":\"burp\"")
+        // A body that is not text is drawn with a warning.
+        std.sys.Fs.write_atomic("gz", b"HTTP/1.1 200 OK\r\n\r\n\x1f\x8b\xff")?
+        assert said(["http", "gz", "--dry-run"])?.0.contains("curl --compressed")
+        let cases: Vec<(Vec<str>, u8, str)> = [
+            (["http"], 2, "-r <request>"),
+            (["http", "both", "-r", "q"], 2, "either FILE"),
+            (["http", "-r", "s"], 1, "--response"),
+            (["http", "-s", "q"], 1, "--request"),
+            (["http", "-r", "-", "-s", "-"], 2, "bloodshot http -"),
+            (["http", "both", "--window"], 2, "--hs"),
+            (["http", "both", "-c", "2"], 2, "--hr <line>"),
+            (["http", "both", "--scale", "9"], 2, "2 is the usual"),
+        ]
+        for (args, want, hint) in cases {
+            let (answer, status) = said(args)?
+            assert status == want && answer.starts_with("error: ") && answer.contains(hint)
+        }
+    }
+}
+
+test "http takes from the kept options the ones it has" {
+    let (args, used) = http_args(["--theme", "nord", "--window", "--title", "a b", "--no-shadow"])
+    assert used && args == ["--theme", "nord", "--no-shadow"]
+    assert !http_args(["--window"]).1
+}
+
+test "JSON in one long line is indented, and anything else stays as it was" {
+    let start = "HTTP/1.1 200 OK\n\n"
+    let long = "{\"a\":\"x, {y}: \\\"z\",\"empty\":{},\"list\":[1,-2.5e3,true],\"none\":[ ],\"deep\":{\"b\":null}}"
+    let (neat, changed) = tidy("$start$long")
+    assert changed && neat == "$start{\n  \"a\": \"x, {y}: \\\"z\",\n  \"empty\": {},\n  \"list\": [\n    1,\n    -2.5e3,\n    true\n  ],\n  \"none\": [],\n  \"deep\": {\n    \"b\": null\n  }\n}"
+    let pad = "\"${"x".repeat(80)}\""
+    for body in ["{\"a\":1}", "<p>${"x".repeat(80)}</p>", "[$pad", "[$pad}", "[$pad] and more", "[$pad,1 2]", "[$pad]\n[1]", "[$pad,\"open]"] {
+        let (same, touched) = tidy("$start$body")
+        assert !touched && same == "$start$body"
+    }
+    assert !tidy("GET / HTTP/1.1\nHost: x").1
+}
+
+priv fn busy() -> str {
+    let out: str = "GET /list HTTP/1.1\nHost: a.example\nAccept: */*\nUser-Agent: x\nDNT: 1\nX-Role: admin\n\nHTTP/1.1 200 OK\nDate: today\nServer: s/1\n\n{\n  \"rows\": {\n"
+    for i in 0..60 { out.push("    \"k$i\": $i,\n") }
+    out.push("    \"end\": 0\n  }\n}\n")
+    move out
+}
+
+test "routine headers fold and a tall body keeps what is marked and what holds it" {
+    let (report, d) = shoot_http([], busy())?
+    assert d.panes[0].rows[2].row is .Fold { from, to } && from == 2 && to == 5
+    assert fold_label(d.panes[0].source, 2, 5) == "··· 3 headers: Accept, User-Agent, Dnt"
+    // One alone takes no more room than its fold.
+    assert d.panes[1].rows[1].row is .Text { line, .. } && line == 1
+    assert report.response is .Some(s) && s.lines_shown == 34 && s.lines_total == 69
+    // A mark brings its header back.
+    assert shoot_http(["-m", "User-Agent"], busy())?.0.request is .Some(q) && q.lines_shown == q.lines_total
+    let deep = shoot_http(["-m", "k40"], busy())?.1
+    let lines: Vec<u64> = []
+    for r in deep.panes[1].rows { if r.row is .Text { line, .. } { lines.push(line + 1) } }
+    assert lines == [1, 2, 3, 4, 5, 6, 44, 45, 46, 47, 48, 49, 50]
+    let all = shoot_http(["--full"], busy())?.0
+    assert all.request is .Some(a) && a.lines_shown == a.lines_total && all.response is .Some(b) && b.lines_shown == b.lines_total
+}
+
+test "a note has a place, a number and an explanation" {
+    let one = Note.parse("response: x => y => Why")?
+    assert one.request == .Some(false) && one.place == "x => y" && one.text == "Why"
+    let (report, d) = shoot_http(["--note", "response:\"admin\":true => Second to look at", "--note", "request:1 => The request"], CAPTURE)?
+    assert report.marks == 2 && report.notes.len() == 2 && report.summary == "POST a.example/reset/QQQ → 403 Forbidden"
+    let first = report.notes[0].clone()
+    assert first.note == 1 && first.message == "response" && first.line == 8 && first.text == "\"admin\": true"
+    assert d.panes[0].pins.len() == 1 && d.panes[0].pins[0].note == 2 && d.panes[1].pins[0].note == 1 && d.notes.len() == 2
+    assert shoot_http(["--note", "admin => x", "--ns", "1"], CAPTURE)?.0.warnings.len() > 0
+    for bad in ["admin", "admin => ", " => x"] { assert http_status(["--note", bad.clone()], CAPTURE)? == 2 }
+    assert http_status(["--note", "request:admin => x"], CAPTURE)? == 1
+    assert http_status(["--redact", "QQQ", "--note", "admin => QQQ leaks"], CAPTURE)? == 1
+}
+
+test "messages stack when side by side would be too wide, with their code in line" {
+    assert !shoot_http([], CAPTURE)?.1.is_stacked()
+    let wide = shoot_http([], CAPTURE.replace("a: b", "").replace("\"d\": 4", "\"d\": \"${"x".repeat(75)}\""))?.1
+    assert wide.is_stacked()
+    let d = shoot_http(["--layout", "stacked"], CAPTURE)?.1
+    let (up, down) = (d.panes[0].clone(), d.panes[1].clone())
+    assert down.top > up.rows[up.rows.len() - 1].y1 && up.x0 == down.x0 && up.x1 == down.x1 && up.code_x == down.code_x
+    assert http_status(["--layout", "round"], CAPTURE)? == 2
+}
+
+test "the same evidence comes as Markdown" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test } {
+        std.sys.write_text("both", CAPTURE)?
+        let (answer, status) = said(["http", "both", "--text", "h.md", "--redact", "QQQ", "-L", "A caption", "--note", "admin => It says so"])?
+        let text = std.sys.Fs.read_text("h.md")?
+        assert status == 0 && answer.contains("\ntext: h.md\n")
+        assert text.starts_with("# POST → 403 Forbidden\n\nA caption\n\n1. It says so\n   - response, line 8: `admin`\n")
+        assert text.contains("\n>  8 |   \"admin\": true,\n") && text.contains("token=███&x=1") && !text.contains("QQQ")
+        assert said(["http", "both", "--text", "none.md", "--dry-run"])?.1 == 0 && !std.sys.Fs.exists("none.md")?
+        for path in ["both", "output.png", "-"] { assert said(["http", "both", "--text", path.clone()])?.1 == 2 }
+    }
+}
+
+test "a very long line keeps its start and what is near a mark" {
+    let page = "HTTP/1.1 200 OK\n\n${"<p>世</p>".repeat(4000)}<b>here</b>${"<p>世</p>".repeat(4000)}"
+    let (report, d) = shoot_http(["-m", "<b>here</b>"], page)?
+    let cuts: u64 = 0
+    let seen: u64 = 0
+    for r in d.panes[0].rows {
+        match r.row {
+            .Cut(n) => { cuts += 1; seen += n },
+            .Text { line, from, to } => if line == 2 { seen += to - from },
+            _ => (),
+        }
+    }
+    // Every cell is either drawn or counted.
+    assert report.marks == 1 && cuts == 2 && seen == d.panes[0].source.lines[2].cells.len() && d.height < 1200
+    assert http_status(["--full"], page)? == 1 && http_status([], page)? == 0
+}
+
+test "headers are written Name: value, and what is not a header stays as it came" {
+    let (neat, wrong) = with_proper_headers("GET /a:b HTTP/1.1\nhost:a.example\nX-API-KEY:  aB:c \nbad name: x\ntransfer-encoding : chunked\nETag:\n\nnot-a-header: x")
+    assert neat == "GET /a:b HTTP/1.1\nHost: a.example\nX-Api-Key: aB:c\nbad name: x\ntransfer-encoding : chunked\nEtag:\n\nnot-a-header: x"
+    assert wrong == [4, 5]
+    assert with_proper_headers(":method: GET\n:path: /\nx-role: a").0 == ":method: GET\n:path: /\nX-Role: a"
+    let lower = "HTTP/2 200\r\ncontent-type: text/plain\r\nx-role: Admin\r\n\r\nx-role: y\r\n"
+    let (report, d) = shoot_http(["--note", "response:x-role: Admin => One", "-m", "content-type"], lower)?
+    assert report.marks == 2 && report.warnings.is_empty() && d.panes[0].source.lines[1].text == "Content-Type: text/plain"
+    assert shoot_http(["--redact", "x-role"], lower)?.0.redactions == 2
 }

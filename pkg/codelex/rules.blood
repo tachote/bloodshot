@@ -1,7 +1,7 @@
 namespace codelex
 
 /// Canonical name first, then its aliases and file extensions.
-priv const ALIASES: [str; 125] = [
+priv const ALIASES: [str; 126] = [
     "blood", "rust rs", "javascript js mjs cjs jsx node", "typescript ts mts cts tsx", "python py py3 pyi pyw python3 bzl starlark star mojo sage",
     "shell sh bash zsh ksh fish console", "json jsonc json5 ipynb har webmanifest", "c h objc m mm objective-c",
     "sql mysql plsql tsql sqlite postgres postgresql psql pgsql", "diff patch udiff",
@@ -9,7 +9,7 @@ priv const ALIASES: [str; 125] = [
     "scala sc", "dart", "lua", "groovy gradle", "perl pl pm", "elixir ex exs", "powershell ps1 psm1 psd1 pwsh",
     "hcl tf tfvars terraform", "graphql gql", "protobuf proto", "solidity sol", "zig", "r", "haskell hs", "nix",
     "dockerfile containerfile docker", "makefile make mk", "toml", "ini cfg conf properties env dotenv service editorconfig", "yaml yml",
-    "html htm xhtml vue svelte astro", "xml xsl xsd plist svg pom csproj", "css scss sass less", "markdown md mdx", "text txt plain log",
+    "html htm xhtml vue svelte astro", "xml xsl xsd plist svg pom csproj", "css scss sass less", "markdown md mdx", "http", "text txt plain log",
     "ocaml ml mli", "fsharp fs fsi fsx f#", "clojure clj cljs cljc edn", "lisp el cl lsp emacs-lisp elisp common-lisp", "scheme scm ss rkt racket",
     "erlang erl hrl", "julia jl", "nim nims", "crystal cr", "fortran f90 f95 f03 f for", "matlab octave mlx", "vb vbs bas vba vbnet",
     "vim viml", "latex tex sty cls bib", "cmake", "nginx", "gleam", "prisma", "pascal pas dpr delphi", "asm s nasm assembly",
