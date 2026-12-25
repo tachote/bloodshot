@@ -9,6 +9,8 @@ pub struct Find {
     mark: Vec<str>
     @cli.Command(section: "Lines and marks", value_name: "REGEX", help: "Mark every match of REGEX (repeatable)")
     mark_re: Vec<str>
+    @cli.Command(section: "Lines and marks", value_name: "'PLACE => TEXT'", help: "Mark PLACE with a number and explain it under the picture (repeatable, in the order of the story). PLACE is a text, or line:8, line:8-9 or line:8:3-20. For HTTP, also request:TEXT, response:TEXT, request:6 and response:8:3-20")
+    note: Vec<str>
     @cli.Command(section: "Lines and marks", short: "c", value_name: "N", help: "Show only the marked lines and N lines around them")
     context: Option<u64>
     @cli.Command(section: "Lines and marks", help: "Fade the lines without a mark")
@@ -43,14 +45,18 @@ pub struct Look {
     no_footnote: bool
     @cli.Command(section: "Look", short: "L", value_name: "TEXT", help: "Caption under the window")
     label: Option<str>
+    @cli.Command(section: "Look", value_name: "N", default: "1", last_wins: true, help: "Number of the first note, to go on from another picture")
+    first_note: u64
 }
 
 @derive(cli.Command)
 pub struct Output {
-    @cli.Command(section: "Output", short: "o", value_name: "PATH", help: "PNG, WebP or SVG to write, or - for a PNG on standard output (default: output.png)")
+    @cli.Command(section: "Output", short: "o", value_name: "PATH", help: "PNG, WebP, SVG or MP4 to write, or - for a PNG on standard output (default: output.png). An MP4 tells the notes one by one")
     output: Option<str>
     @cli.Command(section: "Output", short: "C", long: "copy", help: "Put the PNG on the clipboard, and write a file only with -o")
     to_clipboard: bool
+    @cli.Command(section: "Output", value_name: "X", default: "1", last_wins: true, help: "Pace of an MP4, 0.25 to 4: each note stays as long as it takes to read")
+    speed: f64
     @cli.Command(section: "Output", help: "Check everything and report, without writing anything")
     dry_run: bool
     @cli.Command(section: "Output", help: "Answer in JSON, with every field, instead of TOON")
@@ -130,28 +136,34 @@ priv fn merge(mut all: Vec<Vec<Region>>, move more: Vec<Vec<Region>>) {
 pub fn Look.check(l: Look) fails { Failure } {
     if l.scale == 0 || l.scale > 4 { fail usage("--scale goes from 1 to 4", "2 is the usual size, for high-density screens") }
     if (l.padding ?? 0) > 1000 { fail usage("--padding goes from 0 to 1000", "Try 64") }
+    if l.first_note == 0 || l.first_note > 9999 { fail usage("--first-note goes from 1 to 9999", "Use the number that follows the last note of the other picture") }
 }
 
-/// A picture that looks as asked, with neither bar nor tab.
-pub fn Look.shot(l: Look, title: str, move theme: Theme, move page: Page) -> Shot {
+/// The scale to draw at: a film goes closer to its windows than a picture.
+fn Look.drawn(l: Look, film: bool) -> u64 { if film { (l.scale * 3 + 1) / 2 } else { l.scale } }
+
+/// A picture that looks as asked, with neither bar nor tab, or a scene of a film.
+pub fn Look.shot(l: Look, title: str, move theme: Theme, move page: Page, film: bool) -> Shot {
     Shot {
         title: clean(title).0,
         caption: clean(l.label ?? "").0,
         theme: move theme,
         page: move page,
-        padding: l.padding,
-        scale: l.scale,
+        padding: if film { .Some(0) } else { l.padding },
+        scale: l.drawn(film),
         window: false,
         tab: false,
         numbers: !l.no_line_numbers,
-        shadow: !l.no_shadow,
+        shadow: !l.no_shadow && !film,
         focus: false,
-        footnote: !l.no_footnote,
+        footnote: !l.no_footnote && !film,
         ligatures: l.ligatures,
         wrap: .None,
         notes: [],
         remark: "",
         layout: .Auto,
+        first_note: l.first_note,
+        film: if film { l.scale } else { 0 },
     }
 }
 
@@ -178,27 +190,36 @@ fn Output.check(o: Output, inputs: [str]) needs { std.sys.Fs } fails { Failure }
     let target = o.target()
     if target.is_empty() || target == "-" { return }
     let lower = target.ascii_lower_str()
-    if !lower.ends_with(".svg") && !lower.ends_with(".webp") && !lower.ends_with(".png") {
-        fail usage("`$target` is not a .png, a .webp or a .svg", "Pass a path that ends in one of them, such as `-o code.png`")
+    if !lower.ends_with(".svg") && !lower.ends_with(".webp") && !lower.ends_with(".png") && !lower.ends_with(".mp4") {
+        fail usage("`$target` is not a .png, a .webp, a .svg or an .mp4", "Pass a path that ends in one of them, such as `-o code.png`")
     }
     for path in inputs {
         if same_file(path, target) { fail usage("--output would overwrite the input", "Pass another path, such as `-o code.png`") }
     }
 }
 
+/// Refuses a video that has nothing to tell.
+fn Output.check_film(o: Output, notes: u64) fails { Failure } {
+    if !(o.speed >= 0.25 && o.speed <= 4.0) { fail usage("--speed goes from 0.25 to 4", "1 is the usual pace") }
+    if o.is_film() && notes == 0 { fail usage("a video tells the notes, and there are none", "Add `--note '<text> => <what it shows>'`, once per step") }
+}
+
+/// Whether the picture is a video.
+fn Output.is_film(o: Output) -> bool { o.target().ascii_lower_str().ends_with(".mp4") }
+
 /// Whether the picture ends up in a file.
 fn Output.writes(o: Output) -> bool { !o.dry_run && !o.target().is_empty() && o.target() != "-" }
 
 /// Takes the picture where it was asked. Returns it when that is standard output.
-fn Output.deliver(o: Output, drawing: Drawing, fonts: Fonts) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failure } {
+fn Output.deliver(o: Output, drawing: Drawing, fonts: Fonts) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Failure } {
     if o.dry_run { return .None }
     let target = o.target()
     let lower = target.ascii_lower_str()
     let vector = lower.ends_with(".svg")
     let webp = lower.ends_with(".webp")
-    let picture: Vec<u8> = if vector { std.bytes.of_str(drawing.svg(fonts)?) } else if webp { drawing.webp()? } else { drawing.png() }
+    let picture: Vec<u8> = if vector { std.bytes.of_str(drawing.svg(fonts)?) } else if webp { drawing.webp()? } else if o.is_film() { film([drawing.clone()], [fonts.clone()], o.speed)? } else { drawing.png() }
     if o.to_clipboard {
-        if vector || webp { copy_picture(drawing.png())? } else { copy_picture(picture)? }
+        if vector || webp || o.is_film() { copy_picture(drawing.png())? } else { copy_picture(picture)? }
     }
     if target == "-" { return .Some(move picture) }
     if o.writes() {

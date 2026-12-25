@@ -57,6 +57,19 @@ pub fn Canvas.place(mut c: Canvas, x: i64, y: i64, p: Picture, veil: Rgb, fade: 
     }
 }
 
+/// Copies the part of `r` that the canvas shows from an opaque picture `width` wide whose top-left corner is at
+/// `(x, y)`: `0xBBGGRR`, row by row. `fade`, from 0 to 1, takes it toward `veil`.
+pub fn Canvas.paste(mut c: Canvas, x: i64, y: i64, width: u64, px: [u32], r: Rect, veil: Rgb, fade: f64) requires width > 0 && px.len() % width == 0 {
+    let k = clip(c, Rect { x0: std.num.max(r.x0, x), y0: std.num.max(r.y0, y), x1: std.num.min(r.x1, x + width.to_i64()), y1: std.num.min(r.y1, y + (px.len() / width).to_i64()) })
+    for j in k.y0..k.y1 {
+        let from = (j - y).to_u64() * width
+        for i in k.x0..k.x1 {
+            let v = px[from + (i - x).to_u64()] & 0xff_ffff
+            c.pixels[index(c, i, j)] = if fade > 0.0 { packed(mix(unpacked(v), veil, fade)) } else { v }
+        }
+    }
+}
+
 /// Paints the part of `r` that the canvas shows with `p`, enlarged or shrunk until it covers a page
 /// `width` by `height` and centred on it. Each pixel is the average of what it covers of the picture,
 /// and one that covers less than a pixel is read between its neighbors.

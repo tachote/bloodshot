@@ -1,0 +1,154 @@
+namespace flatmp4
+
+/// Whether no code starts another. A size of 0 is no code.
+fn stands_apart(sizes: [u8], codes: [u8]) -> bool {
+    for i in 0..sizes.len() {
+        for k in 0..sizes.len() {
+            if i == k || sizes[i] == 0 || sizes[k] < sizes[i] { continue }
+            if codes[k].to_u64() >> (sizes[k] - sizes[i]).to_u64() == codes[i].to_u64() { return false }
+        }
+    }
+    true
+}
+
+test "no code can be taken for another" {
+    for t in 0..3u64 { assert stands_apart(TOKEN_SIZE[t], TOKEN[t]) }
+    assert stands_apart(FEW_TOKEN_SIZE, FEW_TOKEN)
+    for row in 0..15u64 {
+        let sizes: [u8] = ZEROS_SIZE[row * 16..row * 16 + 16]
+        assert stands_apart(sizes, ZEROS[row * 16..row * 16 + 16])
+        // The codes use all the room there is.
+        let room: u64 = 0
+        for s in sizes { if s > 0 { room += 1u64 << (9 - s.to_u64()) } }
+        assert room == 512 || row == 0 || row == 5 || row == 6 || row == 7 || row == 8
+    }
+    for row in 0..7u64 { assert stands_apart(RUN_SIZE[row * 16..row * 16 + 16], RUN[row * 16..row * 16 + 16]) }
+    for k in 0..48u64 { for j in 0..k { assert PARTS[k] != PARTS[j] } }
+}
+
+test "bits go highest first, and no unit holds the start of another" {
+    let w = Bits { out: [], acc: 0, used: 0 }
+    w.ue(0)
+    w.ue(3)
+    w.se(-1)
+    // 1, 00100, 011, and the 1 that ends it.
+    assert w.end() == [0b1001_0001u8, 0b1100_0000]
+    let out: Vec<u8> = []
+    unit(mut out, 0x65, [0u8, 0, 0, 0, 1, 7])
+    assert out == [0u8, 0, 0, 9, 0x65, 0, 0, 3, 0, 0, 3, 1, 7]
+}
+
+/// Noise that is the same every time.
+fn noise(width: u64, height: u64, seed: u32, spread: u32) -> Frame {
+    let px: Vec<u32> = []
+    let s = seed
+    for _ in 0..width * height {
+        s = s.wrapping_mul(1664525).wrapping_add(1013904223)
+        px.push(((s >> 8) % spread) | (((s >> 12) % spread) << 8) | (((s >> 16) % spread) << 16))
+    }
+    let f = Frame.new(width, height)
+    f.rows(px)
+    move f
+}
+
+/// The farthest a player's picture is from the one given, in luma.
+fn farthest(e: Encoder) -> i32 {
+    let most: i32 = 0
+    for s in e.strips {
+        for i in 0..s.y.len() {
+            assert s.done_y.px[i] == e.seen.y.px[s.top * s.width + i]
+            most = std.num.max(most, std.i32.abs(s.y[i].to_i32() - s.done_y.px[i].to_i32()))
+        }
+    }
+    most
+}
+
+test "what a player has stays close to what was given" {
+    for (w, h) in [(2u64, 2u64), (17, 33), (100, 164)] {
+        let e = Encoder.new(w, h, 30, 0)
+        for seed in 1..5u32 {
+            let f = noise(w, h, seed, if seed == 3 { 20 } else { 256 })
+            e.show(f, 0, [], .Fast, false)
+            e.show(f, 0, [], .Rest, seed == 4)
+            assert farthest(e) <= 11
+        }
+        assert e.frames() == 8 && e.keys == [1u32, 8]
+    }
+}
+
+test "holding still costs next to nothing" {
+    let e = Encoder.new(320, 200, 30, 0)
+    let f = noise(320, 200, 7, 40)
+    e.show(f, 0, [], .Rest, false)
+    let before = e.data.len()
+    e.hold(300)
+    // The same picture again changes nothing either.
+    e.show(f, 0, [], .Rest, false)
+    assert e.frames() == 302 && e.data.len() - before < 301 * 12
+    let file = e.finish()
+    assert file.view_of()[4..8].eq(b"ftyp") && file.view_of()[36..40].eq(b"moov")
+}
+
+test "a picture that says how it moved takes less" {
+    let big = noise(400, 300, 5, 200)
+    let sizes: Vec<u64> = []
+    for told in [true, false] {
+        let e = Encoder.new(320, 192, 30, 0)
+        e.show(Part { of: big.clone(), x: 10, y: 20 }, 0, [], .Rest, false)
+        let before = e.data.len()
+        let motions: Vec<Motion> = if told { [Motion { x0: 0.0, y0: 0.0, x1: 320.0, y1: 192.0, scale: 1.0, dx: 7.0, dy: -3.0 }] } else { [] }
+        e.show(Part { of: big.clone(), x: 17, y: 17 }, 0, motions, .Fast, false)
+        sizes.push(e.data.len() - before)
+    }
+    assert sizes[0] * 5 < sizes[1]
+}
+
+/// What a larger frame has from `(x, y)` on.
+struct Part { of: Frame, x: u64, y: u64 }
+
+impl Painter for Part {
+    fn paint(p: Part, _at: u64, mut s: Strip) {
+        for r in 0..s.height { for c in 0..s.width { s.y[r * s.width + c] = p.of.y.px[(p.y + s.top + r) * p.of.y.stride + p.x + c] } }
+    }
+}
+
+test "colors turn into BT.709 of limited range" {
+    let f = Frame.new(4, 2)
+    f.rows([0u32, 0, 0xff_ffff, 0xff_ffff, 0, 0, 0xff_ffff, 0xff_ffff])
+    assert f.y.px[0] == 16 && f.y.px[2] == 235 && f.u.px[0] == 128 && f.v.px[1] == 128
+    let red = Frame.new(2, 2)
+    red.rows([255u32, 255, 255, 255])
+    assert red.y.px[0] == 63 && red.u.px[0] == 102 && red.v.px[0] == 240
+}
+
+test "sizes that players refuse do not fit" {
+    assert fits(4096, 2304) && fits(1, 1)
+    assert !fits(4097, 10) && !fits(4096, 4096) && !fits(0, 5)
+}
+
+test "parts made apart join into one video" {
+    let a = Encoder.new(64, 64, 30, 0)
+    a.show(noise(64, 64, 1, 90), 0, [], .Rest, true)
+    a.hold(2)
+    let b = Encoder.new(64, 64, 30, 1)
+    b.show(noise(64, 64, 2, 90), 0, [], .Rest, true)
+    let size = a.data.len() + b.data.len()
+    a.append(b.cut())
+    assert a.frames() == 4 && a.keys == [1u32, 4] && a.data.len() == size
+}
+
+/// Paints a frame only where there is nothing yet, as who knows that nothing changed would.
+struct Lazy { of: Frame }
+
+impl Painter for Lazy {
+    fn paint(p: Lazy, at: u64, mut s: Strip) { if s.fresh { Painter.paint(p.of, at, mut s) } }
+}
+
+test "a part that starts where nothing changed has the whole picture" {
+    let of = noise(64, 160, 3, 90)
+    let all = Encoder.new(64, 160, 30, 0)
+    all.show(of, 7, [], .Rest, true)
+    let lazy = Encoder.new(64, 160, 30, 0)
+    lazy.show(Lazy { of: of.clone() }, 7, [], .Rest, true)
+    assert lazy.data == all.data
+}

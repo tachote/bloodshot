@@ -1,0 +1,399 @@
+namespace flatmp4
+
+// Every frame but the ones that stand alone looks back at the last one, block by block and up to a quarter of a pixel.
+
+/// How far to look for a block in the last picture, in quarters of a pixel.
+@derive(Copy, Eq)
+struct Vector { x: i32, y: i32, back: bool }
+
+const STAYS: Vector = Vector { x: 0, y: 0, back: true }
+/// A block that did not look back.
+const APART: Vector = Vector { x: 0, y: 0, back: false }
+
+/// What a vector that the neighbors do not foretell costs, as a sum of differences.
+const TELLING: i32 = 40
+/// A guess this good needs no better one.
+const GOOD: i32 = 160
+/// Past this, a block of one color is better written anew.
+const PLAIN: i32 = 200
+/// What a level of 1 is worth by the zeros before it: high frequencies show less.
+const WORTH: [u64; 16] = [3, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+/// A row of [[Block.patch]].
+const PATCH: u64 = 32
+/// What the planes of the colors of a strip have past their end, for loads that take more than they use.
+const SPARE: u64 = 16
+
+@overflow(wrap)
+fn Strip.encode(mut s: Strip, seen: Frame, motions: [Motion], t: Turn) {
+    let qp = match t.quality { .Rest => FINE, .Slow => SOFT, .Fast => ROUGH }
+    let rest = t.quality == .Rest
+    let w = slice(t, s.top / 16 * s.across, qp)
+    s.block.set(qp, if rest { FINE } else { GLOW }, rest)
+    std.slice.fill(mut s.used_y.view_of_mut(), 0)
+    std.slice.fill(mut s.used_u.view_of_mut(), 0)
+    std.slice.fill(mut s.used_v.view_of_mut(), 0)
+    s.still = !t.key
+    let skipped: u64 = 0
+    for my in 0..s.down {
+        for mx in 0..s.across {
+            let m = my * s.across + mx
+            if t.key {
+                s.block.take(s.y, s.u, s.v, s.across, mx, my)
+                s.block.suit()
+                s.guessed_block(mut w, mx, my, 0)
+                s.rough[m] = !rest
+                continue
+            }
+            let same = s.is_same(mx, my)
+            let settles = false
+            if same && s.rough[m] && !rest {
+                s.block.take(s.y, s.u, s.v, s.across, mx, my)
+                settles = s.block.settles()
+            }
+            if same && !(s.rough[m] && (rest || settles)) {
+                if s.skips_to(mx, my) == STAYS {
+                    skipped += 1
+                } else {
+                    // Its neighbors move, so it has to say that it does not.
+                    let told = s.foretold(mx, my)
+                    w.ue(skipped)
+                    skipped = 0
+                    w.put(1, 1)
+                    w.se((0 - told.x).to_i64())
+                    w.se((0 - told.y).to_i64())
+                    w.ue(0)
+                }
+                s.vectors[m] = STAYS
+                continue
+            }
+            s.still = false
+            if !settles {
+                s.block.take(s.y, s.u, s.v, s.across, mx, my)
+                s.block.suit()
+            }
+            if s.moved_block(mut w, seen, motions, mx, my, skipped) { skipped = 0 } else { skipped += 1 }
+            s.rough[m] = !rest && !settles
+            if settles { s.block.near = false }
+        }
+    }
+    if skipped > 0 { w.ue(skipped) }
+    s.out.clear()
+    unit(mut s.out, if t.key { 0x65 } else { 0x61 }, w.end())
+    if s.still { return }
+    overwrite(mut s.was_y, 0, s.y)
+    overwrite(mut s.was_u, 0, s.u)
+    overwrite(mut s.was_v, 0, s.v)
+}
+
+/// Whether a block was painted as it was.
+@overflow(wrap)
+fn Strip.is_same(s: Strip, mx: u64, my: u64) -> bool {
+    let from = (my * s.width + mx) * 16
+    for r in 0..16u64 {
+        if !(std.simd.u8x16.load_slice(s.y, from + r * s.width) == std.simd.u8x16.load_slice(s.was_y, from + r * s.width)).all() { return false }
+    }
+    let half = (my * s.width / 2 + mx) * 8
+    for r in 0..8u64 {
+        let at = half + r * s.width / 2
+        if std.bytes.load_u64_le(s.u, at) != std.bytes.load_u64_le(s.was_u, at) || std.bytes.load_u64_le(s.v, at) != std.bytes.load_u64_le(s.was_v, at) { return false }
+    }
+    true
+}
+
+/// The vector that the neighbors of a block foretell.
+@overflow(wrap)
+fn Strip.foretold(s: Strip, mx: u64, my: u64) -> Vector {
+    let m = my * s.across + mx
+    let a = if mx > 0 { s.vectors[m - 1] } else { APART }
+    if my == 0 { return a }
+    let b = s.vectors[m - s.across]
+    let c = if mx + 1 < s.across { s.vectors[m - s.across + 1] } else if mx > 0 { s.vectors[m - s.across - 1] } else { APART }
+    if a.back && !b.back && !c.back { return a }
+    if b.back && !a.back && !c.back { return b }
+    if c.back && !a.back && !b.back { return c }
+    Vector { x: middle(a.x, b.x, c.x), y: middle(a.y, b.y, c.y), back: true }
+}
+
+fn middle(a: i32, b: i32, c: i32) -> i32 { std.num.max(std.num.min(a, b), std.num.min(std.num.max(a, b), c)) }
+
+/// The vector of a block that says nothing.
+fn Strip.skips_to(s: Strip, mx: u64, my: u64) -> Vector {
+    if mx == 0 || my == 0 { return STAYS }
+    let m = my * s.across + mx
+    if s.vectors[m - 1] == STAYS || s.vectors[m - s.across] == STAYS { return STAYS }
+    let v = s.foretold(mx, my)
+    Vector { x: v.x, y: v.y, back: true }
+}
+
+/// Differences between what the block should look like and a guess.
+@overflow(wrap)
+fn miss(want: [u8], px: [u8], at: u64, stride: u64) -> i32 {
+    let sum = std.simd.i16x16.splat(0)
+    for r in 0..16u64 {
+        let a = std.simd.u8x16.load_slice(want, r * 16)
+        let b = std.simd.u8x16.load_slice(px, at + r * stride)
+        sum = sum + differences(a, b)
+    }
+    std.simd.i16x16.reduce_add(sum).to_i32() & 0xffff
+}
+
+/// Writes what the block lacks to look as wanted, after `skipped` that said nothing. Whether it says anything.
+@overflow(wrap)
+fn Strip.moved_block(mut s: Strip, mut w: Bits, seen: Frame, motions: [Motion], mx: u64, my: u64, skipped: u64) -> bool {
+    let m = my * s.across + mx
+    let stride = s.done_y.stride
+    let corner = my * 16 * stride + mx * 16
+    let skip = s.skips_to(mx, my)
+    let told = s.foretold(mx, my)
+    let (x, y) = ((mx * 16).to_i32(), (s.top + my * 16).to_i32())
+
+    // What stands in its place already is the last picture.
+    let best = STAYS
+    let least = miss(s.block.want, s.done_y.px, corner, stride)
+    // What the best guess misses, without what it costs to say.
+    let lacks = least
+    if skip != STAYS { least += TELLING }
+    if least > GOOD && skip != STAYS {
+        s.block.look(seen.y, x * 4 + skip.x, y * 4 + skip.y)
+        let n = miss(s.block.want, s.block.other, 0, 16)
+        if n < least {
+            least = n
+            lacks = n
+            best = skip
+            std.mem.swap(mut s.block.guess, mut s.block.other)
+        }
+    }
+    if least > GOOD {
+        let (cx, cy) = (x.to_f64() + 8.0, y.to_f64() + 8.0)
+        for k in motions {
+            // The blocks on its edge have a part of it.
+            if cx < k.x0 - 8.0 || cx > k.x1 + 8.0 || cy < k.y0 - 8.0 || cy > k.y1 + 8.0 { continue }
+            let v = Vector { x: std.f64.round((cx * k.scale + k.dx - cx) * 4.0).to_i32(), y: std.f64.round((cy * k.scale + k.dy - cy) * 4.0).to_i32(), back: true }
+            if v == STAYS || v == skip || std.i32.abs(v.x) > 8000 || std.i32.abs(v.y) > 2000 { continue }
+            s.block.look(seen.y, x * 4 + v.x, y * 4 + v.y)
+            let n = miss(s.block.want, s.block.other, 0, 16) + TELLING
+            if n < least {
+                least = n
+                lacks = n - TELLING
+                best = v
+                std.mem.swap(mut s.block.guess, mut s.block.other)
+            }
+        }
+    }
+    if (least > PLAIN || (s.block.near && !(best == STAYS && s.block.is_done(s.done_y, corner)))) && s.block.is_plain() {
+        w.ue(skipped)
+        s.guessed_block(mut w, mx, my, 5)
+        s.vectors[m] = APART
+        return true
+    }
+    s.vectors[m] = best
+    if best != STAYS {
+        for r in 0..16u64 { std.simd.u8x16.load_slice(s.block.guess, r * 16).store_slice(mut s.done_y.px, corner + r * stride) }
+        let (hx, hy) = (x * 4 + best.x, y * 4 + best.y)
+        look_color(seen.u, mut s.block.patch, hx, hy, mut s.done_u.px, my * 8 * s.done_u.stride + mx * 8, s.done_u.stride)
+        look_color(seen.v, mut s.block.patch, hx, hy, mut s.done_v.px, my * 8 * s.done_v.stride + mx * 8, s.done_v.stride)
+    }
+
+    let parts: u64 = 0
+    let back: [[i32; 16]; 4] = [[0; 16]; 4]
+    if lacks < s.block.luma.least { for k in 0..16u64 { s.block.counts[k] = 0 } }
+    let sums: [i32; 16] = if lacks < s.block.luma.least { [0; 16] } else { s.block.compare(s.done_y.px, corner, stride) }
+    for q in 0..if lacks < s.block.luma.least { 0u64 } else { 4 } {
+        let worth: u64 = 0
+        for k in q * 4..q * 4 + 4 {
+            s.block.counts[k] = 0
+            if sums[BLOCK_Y[k] * 4 + BLOCK_X[k]] < s.block.luma.least { continue }
+            let f = forward(s.block.lacked(BLOCK_X[k], BLOCK_Y[k]))
+            let n: u64 = 0
+            let run: u64 = 0
+            for i in 0..16u64 {
+                let z = ZIGZAG[i]
+                let l = s.block.luma.level(f[z], z)
+                s.block.lv[k * 16 + i] = l
+                f[z] = l * s.block.luma.multiply[z]
+                if l == 0 {
+                    run += 1
+                    continue
+                }
+                n += 1
+                worth += if l == 1 || l == -1 { WORTH[run] } else { 9 }
+                run = 0
+            }
+            s.block.counts[k] = n
+            back[k % 4] = f
+        }
+        if worth == 0 { continue }
+        // On the way, a few faint details cost more than they show.
+        if !s.block.near && s.block.qp == s.block.sharp_qp && worth < 4 {
+            for k in q * 4..q * 4 + 4 { s.block.counts[k] = 0 }
+            continue
+        }
+        parts = parts | (1 << q)
+        for k in q * 4..q * 4 + 4 {
+            if s.block.counts[k] == 0 { continue }
+            add_back(back[k % 4], mut s.done_y.px, corner + BLOCK_Y[k] * 4 * stride + BLOCK_X[k] * 4, stride)
+        }
+    }
+    let (few_u, more_u) = s.block.tint(mut s.done_u, mx, my, false)
+    let (few_v, more_v) = s.block.tint(mut s.done_v, mx, my, true)
+    let more = more_u || more_v
+    if more { parts += 32 } else if few_u || few_v { parts += 16 }
+    if parts == 0 && best == skip { return false }
+
+    w.ue(skipped)
+    w.put(1, 1)
+    w.se((best.x - told.x).to_i64())
+    w.se((best.y - told.y).to_i64())
+    w.ue(PARTS[parts])
+    if parts == 0 { return true }
+    s.block.tell(mut w)
+    for k in 0..16u64 {
+        if parts & (1 << (k / 4)) == 0 { continue }
+        let (bx, by) = (mx * 4 + BLOCK_X[k], my * 4 + BLOCK_Y[k])
+        let n = s.block.counts[k]
+        w.levels(s.block.lv.view_of()[k * 16..k * 16 + 16], n, near(s.used_y, bx, by, s.across * 4))
+        s.used_y[by * s.across * 4 + bx] = n.to_u8()
+    }
+    if parts >= 16 { s.write_colors(mut w, mx, my, more) }
+    true
+}
+
+/// Copies `side` by `side` pixels from `(x, y)` to `patch`, with the edge of the picture repeated outside of it.
+@overflow(wrap)
+fn mend(p: Plane, x: i32, y: i32, side: i32, mut patch: Vec<u8>) {
+    let (right, low) = (p.stride.to_i32() - 1, (p.px.len() / p.stride).to_i32() - 1)
+    for r in 0..side {
+        let row = std.num.clamp(y + r, 0, low).to_u64() * p.stride
+        for c in 0..side { patch[r.to_u64() * PATCH + c.to_u64()] = p.px[row + std.num.clamp(x + c, 0, right).to_u64()] }
+    }
+}
+
+fn is_inside(p: Plane, x: i32, y: i32, side: i32) -> bool {
+    x >= 0 && y >= 0 && x + side <= p.stride.to_i32() && y + side <= (p.px.len() / p.stride).to_i32()
+}
+
+/// Fills `other` with the luma of the block whose corner is at `(x, y)`, in quarters of a pixel.
+@overflow(wrap)
+fn Block.look(mut b: Block, p: Plane, x: i32, y: i32) {
+    let (left, top) = ((x >> 2) - 2, (y >> 2) - 2)
+    let (fx, fy) = ((x & 3).to_u64(), (y & 3).to_u64())
+    // Loads take a few pixels more than they use.
+    if is_inside(p, left, top, 24) {
+        between(p.px, (top + 2).to_u64() * p.stride + (left + 2).to_u64(), p.stride, fx, fy, mut b.other)
+    } else {
+        mend(p, left, top, 24, mut b.patch)
+        between(b.patch, PATCH * 2 + 2, PATCH, fx, fy, mut b.other)
+    }
+}
+
+@inline
+@overflow(wrap)
+fn load(px: [u8], at: u64) -> simd<i16, 16> { std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(px, at)) }
+
+@inline
+@overflow(wrap)
+fn pack(v: simd<i16, 16>) -> simd<u8, 16> {
+    let a = v.to_array()
+    let o: [u8; 16] = [0; 16]
+    for i in 0..16u64 { o[i] = std.num.clamp(a[i], 0, 255).to_u8() }
+    std.simd.u8x16.from_array(o)
+}
+
+/// The six taps along `step`, without their division.
+@inline
+@overflow(wrap)
+fn taps(px: [u8], at: u64, step: u64) -> simd<i16, 16> {
+    let far = load(px, at - step * 2) + load(px, at + step * 3)
+    let mid = load(px, at - step) + load(px, at + step * 2)
+    let close = load(px, at) + load(px, at + step)
+    far - mid * std.simd.i16x16.splat(5) + close * std.simd.i16x16.splat(20)
+}
+
+/// What is halfway to the next pixel along `step`.
+@inline
+@overflow(wrap)
+fn half(px: [u8], at: u64, step: u64) -> simd<i16, 16> {
+    let v = (taps(px, at, step) + std.simd.i16x16.splat(16)) >> std.simd.i16x16.splat(5)
+    std.simd.i16x16.max(std.simd.i16x16.min(v, std.simd.i16x16.splat(255)), std.simd.i16x16.splat(0))
+}
+
+@inline
+@overflow(wrap)
+fn mean(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> { (a + b + std.simd.i16x16.splat(1)) >> std.simd.i16x16.splat(1) }
+
+/// The block at `at` plus `fx` and `fy` quarters of a pixel.
+@overflow(wrap)
+fn between(px: [u8], at: u64, stride: u64, fx: u64, fy: u64, mut out: [u8]) {
+    let right: u64 = if fx == 3 { 1 } else { 0 }
+    let low: u64 = if fy == 3 { stride } else { 0 }
+    if fx == 0 && fy == 0 {
+        for r in 0..16u64 { std.simd.u8x16.load_slice(px, at + r * stride).store_slice(mut out, r * 16) }
+        return
+    }
+    if fx == 0 || fy == 0 {
+        let step: u64 = if fx == 0 { stride } else { 1 }
+        let odd = (fx + fy) % 2 == 1
+        for r in 0..16u64 {
+            let i = at + r * stride
+            let v = half(px, i, step)
+            if odd { v = mean(v, load(px, i + right + low)) }
+            pack(v).store_slice(mut out, r * 16)
+        }
+        return
+    }
+    if fx != 2 && fy != 2 {
+        for r in 0..16u64 {
+            let i = at + r * stride
+            pack(mean(half(px, i + low, 1), half(px, i + right, stride))).store_slice(mut out, r * 16)
+        }
+        return
+    }
+    // The middle of four pixels takes six rows of taps.
+    let rows: [simd<i16, 16>; 21] = [std.simd.i16x16.splat(0); 21]
+    for r in 0..21u64 { rows[r] = taps(px, at + r * stride - stride * 2, 1) }
+    for r in 0..16u64 {
+        let i = at + r * stride
+        let far = rows[r] + rows[r + 5]
+        let mid = rows[r + 1] + rows[r + 4]
+        let close = rows[r + 2] + rows[r + 3]
+        // The same as taps over 1024, without leaving 16 bits.
+        let two = std.simd.i16x16.splat(2)
+        let v = (std.simd.i16x16.sat_add(((far - mid) >> two) - mid, close) >> two) + close
+        v = (v + std.simd.i16x16.splat(32)) >> std.simd.i16x16.splat(6)
+        v = std.simd.i16x16.max(std.simd.i16x16.min(v, std.simd.i16x16.splat(255)), std.simd.i16x16.splat(0))
+        if fy != 2 { v = mean(v, half(px, i + low, 1)) } else if fx != 2 { v = mean(v, half(px, i + right, stride)) }
+        pack(v).store_slice(mut out, r * 16)
+    }
+}
+
+/// Writes the color of the block whose corner is at `(x, y)`, in eighths of a pixel of color.
+@overflow(wrap)
+fn look_color(p: Plane, mut patch: Vec<u8>, x: i32, y: i32, mut out: [u8], to: u64, stride: u64) {
+    let (left, top) = (x >> 3, y >> 3)
+    let (fx, fy) = (x & 7, y & 7)
+    // Loads take a few pixels more than they use.
+    if is_inside(p, left, top, 18) {
+        blend(p.px, top.to_u64() * p.stride + left.to_u64(), p.stride, fx, fy, mut out, to, stride)
+    } else {
+        mend(p, left, top, 9, mut patch)
+        blend(patch, 0, PATCH, fx, fy, mut out, to, stride)
+    }
+}
+
+@inline
+@overflow(wrap)
+fn blend(px: [u8], at: u64, step: u64, fx: i32, fy: i32, mut out: [u8], to: u64, stride: u64) {
+    let (a, b) = (std.simd.i16x16.splat(((8 - fx) * (8 - fy)).to_i16()), std.simd.i16x16.splat((fx * (8 - fy)).to_i16()))
+    let (c, d) = (std.simd.i16x16.splat(((8 - fx) * fy).to_i16()), std.simd.i16x16.splat((fx * fy).to_i16()))
+    for r in 0..4u64 {
+        let i = at + r * 2 * step
+        let (one, one_on) = (rows_of(px, i, step), rows_of(px, i + 1, step))
+        let (two, two_on) = (rows_of(px, i + step, step), rows_of(px, i + step + 1, step))
+        let v = std.simd.i16x16.widen_u8(one) * a + std.simd.i16x16.widen_u8(one_on) * b + std.simd.i16x16.widen_u8(two) * c + std.simd.i16x16.widen_u8(two_on) * d
+        let done = pack((v + std.simd.i16x16.splat(32)) >> std.simd.i16x16.splat(6)).to_array()
+        for k in 0..8u64 {
+            out[to + r * 2 * stride + k] = done[k]
+            out[to + (r * 2 + 1) * stride + k] = done[k + 8]
+        }
+    }
+}

@@ -1,0 +1,660 @@
+namespace bloodshot
+
+// A video tells the notes one by one, as someone who points at a screen would: the camera goes to what a note is about, a
+// box takes its place there, and the words come under it. What answers something comes when a note first needs it: an
+// answer line by line, and a command as it is typed.
+
+const FPS: u64 = 60
+
+/// A moment that stays, and how the video gets to it.
+pub struct Cue {
+    /// Which picture, and what part of its story.
+    pub shot: u64
+    pub scene: Scene
+    pub pose: Pose
+    /// How tall the window is, in its own pixels.
+    pub tall: f64
+    pub boxes: Vec<Zone>
+    /// The words under it, counting from the first of the video.
+    pub words: Option<u64>
+    /// Frames to get there, and frames that it stays.
+    pub lead: u64
+    pub hold: u64
+    pub rows: Vec<Timing>
+}
+
+/// When some rows come, in frames of the lead.
+@derive(Copy)
+pub struct Timing {
+    y0: f64
+    y1: f64
+    from: u64
+    long: u64
+    /// The stretch to type, or the same twice when the rows come at once, and the width of a letter.
+    x0: f64
+    x1: f64
+    step: f64
+}
+
+/// A text under the window, with its number unless it is 0.
+pub struct Words { pub number: u64, pub text: str, pub shot: u64 }
+
+pub struct Plan { pub width: u64, pub height: u64, pub cues: Vec<Cue>, pub words: Vec<Words> }
+
+/// Whether the marks of `note` are in sight.
+fn Drawing.tells(d: Drawing, note: u64) -> bool { d.scene.over || d.scene.note == note }
+
+/// Where what is still to come starts in a pane.
+fn Drawing.until(d: Drawing, pane: Pane) -> i64 {
+    if d.scene.blank { return pane.rows[0].y0 }
+    for r in pane.rows { if r.step > d.scene.step { return r.y0 } }
+    pane.bottom
+}
+
+/// The head of a pane, which does not say how a message ends before it comes.
+fn Drawing.head(d: Drawing, pane: Pane) -> Option<Head> {
+    let .Some(h) = pane.head else { return .None }
+    if pane.rows[0].step > d.scene.step {
+        return .Some(Head { title: h.title.clone(), badge: "", mood: .Neutral, detail: "" })
+    }
+    .Some(h.clone())
+}
+
+/// Frames to read `text`, after `first` seconds to find what it is about.
+priv fn reading(text: str, first: f64, speed: f64) -> u64 {
+    let words: u64 = 0
+    for w in text.split(" ") { if !w.is_empty() { words += 1 } }
+    std.f64.round((first + words.to_f64() * 0.3) * FPS.to_f64() / speed).to_u64()
+}
+
+/// The last step that note `n` needs in sight.
+priv fn Drawing.needs(d: Drawing, n: u64) -> u64 {
+    let step: u64 = 0
+    for p in d.panes { for (note, row, _) in p.places { if note == n { step = std.num.max(step, p.rows[row].step) } } }
+    step
+}
+
+/// The boxes of what a note is about, in the pixels of the window.
+priv fn Drawing.boxes(d: Drawing) -> Vec<Zone> {
+    let out: Vec<Zone> = []
+    for p in d.panes { for b in p.marks { out.push(Zone { x0: b.x0.to_f64(), y0: b.y0.to_f64(), x1: b.x1.to_f64(), y1: b.y1.to_f64() }) } }
+    move out
+}
+
+/// How the rows that `next` adds to the scene of `d` come, and how long all of them take.
+fn Drawing.timings(d: Drawing, next: Scene) -> (Vec<Timing>, u64) {
+    let out: Vec<Timing> = []
+    let at: u64 = 4
+    for p in d.panes {
+        let fresh = [r for r in p.rows if r.step <= next.step && (d.scene.blank || r.step > d.scene.step)]
+        // Many rows come faster, so that none waits for long.
+        let pace = std.num.min(3, 48 / std.num.max(fresh.len(), 1))
+        for r in fresh {
+            let t = Timing { y0: r.y0.to_f64(), y1: r.y1.to_f64(), from: at, long: 14, x0: 0.0, x1: 0.0, step: 0.0 }
+            at += pace
+            if r.row is .Text { line, from, to } && p.source.lines[line].typed is .Some(start) {
+                let first = std.num.max(start, from)
+                let left = p.x0 + p.code_x
+                t.step = d.code.advance.to_f64()
+                t.x0 = (left + (first - from).to_i64() * d.code.advance).to_f64()
+                t.x1 = (left + (to - from).to_i64() * d.code.advance).to_f64()
+                t.long = std.num.min(std.num.max((to - std.num.min(first, to)) * 3 / 2, 18), 84)
+                at += t.long + 8
+            }
+            out.push(t)
+        }
+    }
+    let end: u64 = 0
+    for t in out { end = std.num.max(end, t.from + t.long) }
+    (move out, end)
+}
+
+/// How tall a window is when it only holds what the scene shows.
+priv fn Drawing.tall(d: Drawing) -> f64 {
+    let whole = d.win.height().to_f64()
+    let (end, last) = (0i64, 0i64)
+    for p in d.panes {
+        if p.screen is .Some(_) { return whole }
+        for r in p.rows {
+            last = std.num.max(last, r.y1)
+            end = std.num.max(end, if r.step <= d.scene.step { r.y1 } else { p.rows[0].y0 })
+        }
+    }
+    std.f64.min(whole, std.f64.max(whole - (last - end).to_f64(), 0.0))
+}
+
+/// Where the camera stands to see all of a window, or `boxes` in it from closer.
+priv fn Drawing.pose(d: Drawing, plan: Plan, boxes: [Zone], words: bool) -> Pose {
+    let u = plan.height.to_f64() / 1080.0
+    let (w, h) = (d.win.width().to_f64(), d.tall())
+    // Letters of the code never get larger than on the closest look.
+    let most = plan.height.to_f64() / 1080.0 * 2.0 / d.z.k / 2.0 * 1.42
+    let edge: f64 = if words { 52.0 } else { 72.0 }
+    let (left, top, room) = (96.0 * u, edge * u, plan.width.to_f64() - 192.0 * u)
+    // Without words, the window is in the middle of the picture.
+    let end: f64 = if words { FOOT - 6.0 } else { 1080.0 - 72.0 }
+    let tall = end * u - top
+    // A long file is not all in sight: the camera goes down it.
+    let all = std.f64.min(std.f64.max(std.f64.min(tall / h, most * 0.94), most * 0.6), room / w)
+    let zoom = all
+    let (cx, cy) = (w / 2.0, h / 2.0)
+    if boxes.len > 0 {
+        let z = boxes[0]
+        for b in boxes { z = Zone { x0: std.f64.min(z.x0, b.x0), y0: std.f64.min(z.y0, b.y0), x1: std.f64.max(z.x1, b.x1), y1: std.f64.max(z.y1, b.y1) } }
+        let close = std.f64.min(room * 0.86 / (z.x1 - z.x0), tall * 0.62 / (z.y1 - z.y0))
+        zoom = std.f64.clamp(std.f64.min(close, all * 1.7), all, std.f64.max(most * 1.12, all))
+        cx = (z.x0 + z.x1) / 2.0
+        cy = (z.y0 + z.y1) / 2.0
+    }
+    // No wall comes in sight where the window could be.
+    let x = if w * zoom <= room { left + (room - w * zoom) / 2.0 } else { std.f64.clamp(left + room / 2.0 - cx * zoom, left + room - w * zoom, left) }
+    // A window that is not whole in sight starts at its top.
+    if boxes.len == 0 { cy = 0.0 }
+    let y = if h * zoom <= tall { top + (tall - h * zoom) / 2.0 } else { std.f64.clamp(top + tall * 0.46 - cy * zoom, top + tall - h * zoom, top) }
+    Pose { zoom, x, y }
+}
+
+/// Puts the story at `scene`.
+fn Drawing.stage(mut d: Drawing, scene: Scene, focus: bool) {
+    d.scene = scene
+    d.shot.focus = scene.note > 0 || (scene.over && focus)
+    for k in 0..d.panes.len() {
+        let boxes: Vec<Box> = []
+        let shown = d.panes[k].screen is .Some(_)
+        for i in 0..d.panes[k].rows.len() { d.panes[k].rows[i].marked = false }
+        for (note, row, b) in d.panes[k].places.clone() {
+            if (note > 0 && !d.tells(note)) || d.panes[k].rows[row].step > scene.step || scene.blank { continue }
+            boxes.push(b)
+            // The areas of a screenshot are not of any row.
+            if !shown { d.panes[k].rows[row].marked = true }
+        }
+        d.panes[k].marks = if shown { move boxes } else { joined(move boxes) }
+    }
+}
+
+/// The story of some pictures: what a video shows, and when.
+pub fn plan_film(drawings: [Drawing], speed: f64) -> Plan requires drawings.len > 0 {
+    let (width, height) = drawings[0].size()
+    let plan = Plan { width, height, cues: [], words: [] }
+    let pace = std.f64.clamp(1.0 / speed, 0.5, 1.5)
+    for i in 0..drawings.len {
+        let d = drawings[i].clone()
+        let notes = d.shot.notes.len()
+        let last = last_step(d.panes)
+        let focus = d.shot.focus
+        let caption: Option<u64> = .None
+        if !d.shot.caption.is_empty() {
+            caption = .Some(plan.words.len())
+            plan.words.push(Words { number: 0, text: d.shot.caption.clone(), shot: i })
+        }
+        let types = d.panes[0].source.lines.view_of().any({ l => l.typed is .Some(_) && l.step == 0 })
+        // A command is typed, but a video does not open on an empty window.
+        if i > 0 && types { plan.add(d, i, Scene { note: 0, told: 0, step: 0, over: false, blank: true }, .None, reading("", 0.1, speed), pace, focus) }
+        let step: u64 = if notes == 0 { last } else { 0 }
+        plan.add(d, i, Scene { note: 0, told: 0, step, over: notes == 0 }, caption, reading(d.shot.caption, if notes == 0 { 3.0 } else { 0.9 }, speed), pace, focus)
+        for n in 1..notes + 1 {
+            let need = d.needs(n)
+            while step < need {
+                step += 1
+                plan.add(d, i, Scene { note: 0, told: n - 1, step, over: false }, .None, reading("", 0.45, speed), pace, focus)
+            }
+            plan.words.push(Words { number: n + d.shot.first_note - 1, text: d.shot.notes[n - 1].clone(), shot: i })
+            plan.add(d, i, Scene { note: n, told: n, step, over: false }, .Some(plan.words.len() - 1), reading(d.shot.notes[n - 1], 1.3, speed), pace, focus)
+        }
+        // The one that ends the video stays, whole and with all its marks.
+        if notes > 0 && (i + 1 == drawings.len || step < last) {
+            plan.add(d, i, Scene { note: 0, told: notes, step: last, over: true }, .None, reading("", if i + 1 == drawings.len { 3.0 } else { 1.2 }, speed), pace, focus)
+        }
+    }
+    move plan
+}
+
+priv fn Plan.add(mut plan: Plan, d: Drawing, shot: u64, scene: Scene, words: Option<u64>, hold: u64, pace: f64, focus: bool) {
+    let here = d.clone()
+    here.stage(scene, focus)
+    let boxes = here.boxes()
+    let tall = here.tall()
+    let near: Vec<Zone> = if scene.note > 0 { boxes.clone() } else { [] }
+    let pose = here.pose(plan, near, words is .Some(_))
+    let rows: Vec<Timing> = []
+    let lead: u64 = 0
+    let n = plan.cues.len()
+    if n > 0 && plan.cues[n - 1].shot == shot {
+        let was = plan.cues[n - 1]
+        if was.scene.blank || was.scene.step < scene.step {
+            here.scene = was.scene
+            let (list, end) = here.timings(scene)
+            rows = move list
+            // A command is not typed before the camera gets to it.
+            if was.pose != pose && rows.view_of().any({ r => r.step > 0.0 }) {
+                for r in 0..rows.len() { rows[r].from += ARRIVE }
+                end += ARRIVE
+            }
+            lead = std.num.max(lead, end)
+        }
+        if was.pose != pose { lead = std.num.max(lead, TRAVEL) }
+        if words != was.words { lead = std.num.max(lead, if words is .None { 14 } else { WORDS_AT + 24 }) }
+        if boxes != was.boxes { lead = std.num.max(lead, 40) }
+    } else { lead = if n == 0 { 80 } else { PUSH + if words is .None { 0 } else { 10 } } }
+    let k = if rows.len() > 0 { 1.0 } else { pace }
+    plan.cues.push(Cue { shot, scene, pose, tall, boxes: move boxes, words, lead: std.f64.round(lead.to_f64() * k).to_u64(), hold, rows: move rows })
+}
+
+/// Frames that the camera takes to go somewhere else in a window, and to go to the next one.
+priv const TRAVEL: u64 = 58
+priv const PUSH: u64 = 62
+/// When the camera is as good as there.
+priv const ARRIVE: u64 = 34
+/// When new words start to come.
+priv const WORDS_AT: u64 = 18
+
+/// Slow at both ends, and slower at the second one.
+priv fn glide(t: f64) -> f64 {
+    let s = soft(t)
+    1.0 - (1.0 - s) * (1.0 - s)
+}
+
+/// Fast at first.
+priv fn land(t: f64) -> f64 {
+    let left = 1.0 - std.f64.clamp(t, 0.0, 1.0)
+    1.0 - left * left * left
+}
+
+priv fn between(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
+
+priv fn Pose.toward(a: Pose, b: Pose, t: f64) -> Pose { if t >= 1.0 { b } else { Pose { zoom: between(a.zoom, b.zoom, t), x: between(a.x, b.x, t), y: between(a.y, b.y, t) } } }
+
+/// The same view with everything `by` times as large, seen from `(cx, cy)`.
+priv fn Pose.grown(a: Pose, by: f64, cx: f64, cy: f64) -> Pose { Pose { zoom: a.zoom * by, x: cx + (a.x - cx) * by, y: cy + (a.y - cy) * by } }
+
+/// What is in sight `k` frames after the video leaves the cue before `i`. The worlds are numbered as the cues are.
+fn Plan.moment(plan: Plan, i: u64, k: u64) -> Moment {
+    let c = plan.cues[i]
+    let u = plan.height.to_f64() / 1080.0
+    let at = k.to_f64()
+    let lead = c.lead.to_f64()
+    let (cx, cy) = (plan.width.to_f64() / 2.0, plan.height.to_f64() / 2.0)
+    let banners: Vec<Banner> = []
+    let act = Act { scene: c.shot, old: i, new: i, share: 1.0, reveals: [], pose: c.pose, tall: c.tall, alpha: 1.0, boxes: [Lit { zone: z, alpha: 1.0 } for z in c.boxes], cursor: .None }
+    let come = if c.words is .Some(w) { Banner { sprite: w, alpha: 1.0, drop: 0.0 } } else { Banner { sprite: 0, alpha: 0.0, drop: 0.0 } }
+    // The room for the words opens and closes as the camera moves.
+    let after: f64 = if c.words is .None { 0.0 } else { 1.0 }
+    let before: f64 = if (if i > 0 { plan.cues[i - 1].words } else { c.words }) is .None { 0.0 } else { 1.0 }
+    let room = if k >= c.lead { after } else { between(before, after, glide(at / std.f64.max(lead - 4.0, 1.0))) }
+    if k >= c.lead { return Moment { acts: [move act], banners: if come.alpha > 0.0 { [come] } else { [] }, room } }
+    // Words leave before others come.
+    let start = std.f64.min(WORDS_AT.to_f64(), lead * 0.4)
+    let t = (at - start) / (lead - start)
+    if i > 0 && plan.cues[i - 1].words is .Some(w) {
+        if c.words == .Some(w) { banners.push(come) } else {
+            let gone = std.f64.clamp(at / 12.0, 0.0, 1.0)
+            if gone < 1.0 { banners.push(Banner { sprite: w, alpha: 1.0 - soft(gone), drop: -10.0 * u * gone * gone }) }
+        }
+    }
+    if come.alpha > 0.0 && t > 0.0 && (i == 0 || plan.cues[i - 1].words != c.words) {
+        banners.push(Banner { sprite: come.sprite, alpha: soft(t * 1.6), drop: 30.0 * u * (1.0 - land(t)) })
+    }
+    if i == 0 {
+        // It opens a little closer and steps back.
+        act.pose = c.pose.grown(1.0 + 0.09 * (1.0 - land(at / lead)), cx, cy)
+        return Moment { acts: [move act], banners: move banners, room }
+    }
+    let was = plan.cues[i - 1]
+    if was.shot != c.shot {
+        // One window goes away to the left while the next one comes from the right, closer to the eye.
+        let t = glide(at / std.f64.min(lead, PUSH.to_f64()))
+        let wide = plan.width.to_f64()
+        let leaves = was.pose.grown(1.0 - 0.16 * t, cx, cy)
+        leaves.x -= wide * 0.92 * t
+        act.pose = act.pose.grown(1.0 + 0.10 * (1.0 - t), cx, cy)
+        act.pose.x += wide * 1.02 * (1.0 - t)
+        let old = Act { scene: was.shot, old: i - 1, new: i - 1, share: 1.0, reveals: [], pose: leaves, tall: was.tall, alpha: 1.0 - soft(t * 1.15 - 0.15), boxes: [Lit { zone: z, alpha: 1.0 - soft(at / 14.0) } for z in was.boxes], cursor: .None }
+        return Moment { acts: [move old, move act], banners: move banners, room }
+    }
+    act.old = i - 1
+    act.pose = was.pose.toward(c.pose, glide(at / std.f64.clamp(lead - 4.0, 1.0, TRAVEL.to_f64())))
+    act.tall = between(was.tall, c.tall, glide(at / std.f64.min(lead, 36.0)))
+    act.share = soft(at / std.f64.min(26.0, lead))
+    for r in c.rows {
+        let t = (at - r.from.to_f64()) / r.long.to_f64()
+        if r.step > 0.0 {
+            if t < 0.0 {
+                act.reveals.push(Reveal { y0: r.y0, y1: r.y1, share: 0.0, until: 0.0 })
+                continue
+            }
+            // Whole letters, and the cursor after the last one.
+            let edge = std.f64.min(r.x0 + std.f64.floor((r.x1 - r.x0) * std.f64.min(t, 1.0) / r.step) * r.step, r.x1)
+            act.reveals.push(if t >= 1.0 { Reveal { y0: r.y0, y1: r.y1, share: 1.0, until: 1.0e6 } } else { Reveal { y0: r.y0, y1: r.y1, share: 0.0, until: edge } })
+            if t < 1.2 { act.cursor = .Some(Zone { x0: edge, y0: r.y0 + (r.y1 - r.y0) * 0.12, x1: edge + r.step, y1: r.y1 - (r.y1 - r.y0) * 0.12 }) }
+            continue
+        }
+        act.reveals.push(Reveal { y0: r.y0, y1: r.y1, share: soft(t), until: 0.0 })
+    }
+    // A box goes to the next place of the story rather than leave.
+    let t = glide(at / std.f64.min(lead, 44.0))
+    let lit: Vec<Lit> = []
+    for n in 0..std.num.max(was.boxes.len(), c.boxes.len()) {
+        if n >= c.boxes.len() { lit.push(Lit { zone: was.boxes[n], alpha: 1.0 - soft(at / 12.0) }) } else if n >= was.boxes.len() {
+            let t = (at - 12.0) / 24.0
+            let far = 26.0 * (1.0 - land(t))
+            let z = c.boxes[n]
+            lit.push(Lit { zone: Zone { x0: z.x0 - far, y0: z.y0 - far * 0.7, x1: z.x1 + far, y1: z.y1 + far * 0.7 }, alpha: soft(t * 1.5) })
+        } else {
+            let (a, b) = (was.boxes[n], c.boxes[n])
+            lit.push(Lit { zone: Zone { x0: between(a.x0, b.x0, t), y0: between(a.y0, b.y0, t), x1: between(a.x1, b.x1, t), y1: between(a.y1, b.y1, t) }, alpha: 1.0 })
+        }
+    }
+    act.boxes = move lit
+    Moment { acts: [move act], banners: move banners, room }
+}
+
+/// Seconds from the start of each picture to the start of the next one.
+pub fn Plan.seconds(plan: Plan) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let frames: u64 = 1
+    for i in 0..plan.cues.len() {
+        let c = plan.cues[i]
+        frames += c.lead + c.hold
+        if i + 1 == plan.cues.len() || plan.cues[i + 1].shot != c.shot {
+            out.push(frames.to_f64() / FPS.to_f64())
+            frames = 0
+        }
+    }
+    move out
+}
+
+/// Seconds that a video of one picture takes.
+fn Drawing.seconds(d: Drawing, speed: f64) -> f64 { plan_film([d.clone()], speed).seconds()[0] }
+
+fn length_text(seconds: f64) -> str {
+    let tenths = std.f64.round(seconds * 10.0).to_u64()
+    "${tenths / 10}.${tenths % 10} s"
+}
+
+/// What a video says of how things moved between two moments.
+fn Stage.motions(s: Stage, was: Moment, now: Moment) -> Vec<flatmp4.Motion> {
+    let out: Vec<flatmp4.Motion> = []
+    for b in now.acts {
+        for a in was.acts {
+            if a.scene != b.scene || a.pose == b.pose { continue }
+            let z = s.zone(b)
+            let k = a.pose.zoom / b.pose.zoom
+            out.push(flatmp4.Motion { x0: z.x0, y0: z.y0, x1: z.x1, y1: std.f64.min(z.y1, s.floor(now.room)), scale: k, dx: a.pose.x - b.pose.x * k, dy: a.pose.y - b.pose.y * k })
+        }
+    }
+    for b in now.banners {
+        for a in was.banners {
+            if a.sprite == b.sprite && a.drop != b.drop { out.push(flatmp4.Motion { x0: 0.0, y0: FLOOR * s.unit, x1: s.width.to_f64(), y1: s.height.to_f64(), scale: 1.0, dx: 0.0, dy: a.drop - b.drop }) }
+        }
+    }
+    move out
+}
+
+/// The pictures as an MP4 that tells their notes one by one. Each one brings the fonts it was drawn with.
+pub fn film(move drawings: Vec<Drawing>, fonts: [Fonts], speed: f64) -> Vec<u8> needs { std.tasks.Tasks } fails { Failure } requires drawings.len() > 0 && fonts.len == drawings.len() {
+    let plan = plan_film(drawings, speed)
+    let stage = stage_of(move drawings, fonts, plan)?
+    // The way to each cue starts where the last one stays, so all of them can be made at once. The longest one goes first,
+    // so that none is left alone at the end.
+    let order = [i for i in 0..plan.cues.len() + 1]
+    let work = [stage.work(plan, i) for i in order]
+    order.sort_by_key({ i => 0 - work[i].to_i64() })
+    let parts: Vec<flatmp4.Stretch> = std.tasks.par_map_dynamic(order, 1, { i => stage.part(plan, i) })
+    let reel = flatmp4.Encoder.new(plan.width, plan.height, FPS, 0)
+    for i in 0..parts.len() { for k in 0..parts.len() { if order[k] == i { reel.append(parts[k]) } } }
+    reel.finish()
+}
+
+/// The stretch of a film from where the cue before `i` stays, or from the start, to just before `i` does. The one after
+/// the last cue only stays.
+priv fn Stage.part(s: Stage, plan: Plan, i: u64) -> flatmp4.Stretch {
+    let out = flatmp4.Encoder.new(plan.width, plan.height, FPS, i)
+    let first = s.start_of(plan, i)
+    out.show(s, first, [], .Rest, true)
+    if i > 0 { out.hold(plan.cues[i - 1].hold) }
+    for k in first + 1..if i < plan.cues.len() { first + plan.cues[i].lead } else { 0 } {
+        let motions = s.motions(s.views[k - 1].now, s.views[k].now)
+        out.show(s, k, motions, if motions.view_of().all({ m => is_slow(m) }) { .Slow } else { .Fast }, false)
+    }
+    out.cut()
+}
+
+/// How many rows change in a part, all its pictures together.
+priv fn Stage.work(s: Stage, plan: Plan, i: u64) -> u64 {
+    if i == plan.cues.len() { return 0 }
+    let first = s.start_of(plan, i)
+    let sum = 0.0
+    for v in s.views.view_of()[first + 1..first + plan.cues[i].lead] {
+        let rows = 0.0
+        if v.touched is .Some(list) { for (a, b) in list { rows += b - a } }
+        sum += std.f64.min(rows, s.height.to_f64())
+    }
+    sum.to_u64()
+}
+
+/// The view where the way to a cue starts.
+priv fn Stage.start_of(_s: Stage, plan: Plan, i: u64) -> u64 {
+    let at: u64 = 0
+    for k in 0..i { at += plan.cues[k].lead }
+    at
+}
+
+/// Whether what moves goes less than a pixel or so.
+priv fn is_slow(m: flatmp4.Motion) -> bool {
+    let most = 0.0
+    for (x, y) in [(m.x0, m.y0), (m.x1, m.y1)] { most = std.f64.max(most, std.f64.max(std.f64.abs(x * m.scale + m.dx - x), std.f64.abs(y * m.scale + m.dy - y))) }
+    most < 1.2
+}
+
+/// Everything that a plan shows, drawn once, with its first moment in sight.
+fn stage_of(move drawings: Vec<Drawing>, fonts: [Fonts], plan: Plan) -> Stage needs { std.tasks.Tasks } fails { Failure } {
+    let focus = [d.shot.focus for d in drawings]
+    let far: Vec<bool> = [plan.cues.view_of().any({ c => c.shot == i && c.pose.zoom < 0.56 }) for i in 0..drawings.len()]
+    let worlds: Vec<World> = std.tasks.par_map(plan.cues, { c =>
+        let d = drawings[c.shot].clone()
+        d.stage(c.scene, focus[c.shot])
+        d.world(far[c.shot])
+    })
+    let alike: Vec<Vec<Vec<bool>>> = std.tasks.par_map([i for i in 0..worlds.len()], { i =>
+        let none: Vec<Vec<bool>> = []
+        if i == 0 || plan.cues[i - 1].shot != plan.cues[i].shot { move none } else { alike_rows(worlds[i - 1].frame, worlds[i].frame) }
+    })
+    for i in 0..worlds.len() { worlds[i].alike = alike[i].clone() }
+    let face = word_font()?
+    let sprites: Vec<Sprite> = [drawings[w.shot].words(w, plan, face, fonts[w.shot]) for w in plan.words]
+    let out = Stage {
+        width: plan.width, height: plan.height, unit: plan.height.to_f64() / 1080.0, wall: wall(drawings[0].shot, plan.width, plan.height), worlds: move worlds, sprites: move sprites,
+        tints: [d.tints() for d in drawings], views: [View { now: plan.moment(0, 0), touched: .None }],
+    }
+    for i in 0..plan.cues.len() {
+        for k in 1..plan.cues[i].lead + 1 {
+            let next = plan.moment(i, k)
+            let rows = out.changed(out.views[out.views.len() - 1].now, next)
+            out.views.push(View { now: move next, touched: .Some(move rows) })
+        }
+    }
+    move out
+}
+
+/// By plane, whether each row of two pictures is the same.
+priv fn alike_rows(a: flatmp4.Frame, b: flatmp4.Frame) -> Vec<Vec<bool>> {
+    let out: Vec<Vec<bool>> = []
+    for which in 0..3u64 {
+        let (p, q) = (a.plane(which).px.view_of(), b.plane(which).px.view_of())
+        let step = a.plane(which).stride
+        out.push([p[r * step..(r + 1) * step] == q[r * step..(r + 1) * step] for r in 0..p.len / step])
+    }
+    move out
+}
+
+/// The window of a picture as the camera sees it, and at half its size when it goes `far`.
+priv fn Drawing.world(d: Drawing, far: bool) -> World {
+    let f = flatmp4.Frame.new(d.width, d.win.height().to_u64())
+    d.each_band_to(d.win.y1, { px => f.rows(px[d.width..]) })
+    World { alike: [], small: if far { [halved(f)] } else { [] }, frame: move f }
+}
+
+@overflow(wrap)
+priv fn halved(f: flatmp4.Frame) -> flatmp4.Frame {
+    let out = flatmp4.Frame.new((f.width + 1) / 2, (f.height + 1) / 2)
+    for to in 0..3u64 {
+        let from = f.plane(to)
+        let step = out.plane(to).stride
+        let rows = out.plane(to).px.len() / step
+        let last = from.px.len() / from.stride - 1
+        for r in 0..rows {
+            let a = std.num.min(r * 2, last) * from.stride
+            let b = std.num.min(r * 2 + 1, last) * from.stride
+            for c in 0..step {
+                let (i, j) = (std.num.min(c * 2, from.stride - 1), std.num.min(c * 2 + 1, from.stride - 1))
+                let v = ((from.px[a + i].to_u32() + from.px[a + j].to_u32() + from.px[b + i].to_u32() + from.px[b + j].to_u32() + 2) >> 2).to_u8()
+                if to == 0 { out.y.px[r * step + c] = v } else if to == 1 { out.u.px[r * step + c] = v } else { out.v.px[r * step + c] = v }
+            }
+        }
+    }
+    move out
+}
+
+priv fn tint_of(c: paint.Rgb) -> [i32; 3] {
+    let (y, u, v) = flatmp4.tones(c.r.to_u32() | (c.g.to_u32() << 8) | (c.b.to_u32() << 16))
+    [y.to_i32(), u.to_i32(), v.to_i32()]
+}
+
+priv fn Drawing.tints(d: Drawing) -> Tints {
+    let t = d.shot.theme
+    let light = paint.luminance(t.background) > 0.4
+    Tints { border: tint_of(if light { t.border } else { paint.mix(t.border, t.title, 0.16) }), mark: tint_of(t.mark), text: tint_of(t.text), dark: if light { 0.45 } else { 1.0 } }
+}
+
+/// The color in the middle of a theme's wall and the one far from it.
+priv fn wall_tones(t: Theme) -> (paint.Rgb, paint.Rgb) {
+    // A little of the accent tells the wall from the windows, which have the same gray.
+    if paint.luminance(t.canvas) > 0.4 { return (paint.mix(paint.mix(t.canvas, paint.WHITE, 0.5), t.accent, 0.05), paint.mix(paint.mix(t.canvas, paint.BLACK, 0.16), t.accent, 0.14)) }
+    (paint.mix(paint.mix(t.canvas, t.title, 0.13), t.accent, 0.20), paint.mix(paint.mix(t.canvas, paint.BLACK, 0.62), t.accent, 0.05))
+}
+
+/// What is behind the windows: the wall of the theme with a light on it, or the page that was asked for.
+@overflow(wrap)
+priv fn wall(shot: Shot, width: u64, height: u64) -> flatmp4.Frame {
+    let out = flatmp4.Frame.new(width, height)
+    let c = paint.Canvas.new(width, height, paint.BLACK)
+    match shot.page {
+        .Theme | .Clear => {
+            let (near, far) = wall_tones(shot.theme)
+            let (a, b) = (tint_of(near), tint_of(far))
+            for which in 0..3u64 {
+                let step = out.plane(which).stride
+                let rows = out.plane(which).px.len() / step
+                let f = if which == 0 { 1.0 } else { 2.0 }
+                let across: Vec<f32> = []
+                for x in 0..step {
+                    let v = ((x.to_f64() + 0.5) * f / width.to_f64() - 0.5) / 0.66
+                    across.push((v * v).to_f32())
+                }
+                let (from, span) = (b[which].to_f32(), (a[which] - b[which]).to_f32())
+                let seed: u32 = 77
+                for r in 0..rows {
+                    let v = ((r.to_f64() + 0.5) * f / height.to_f64() - 0.30) / 0.80
+                    let v2 = (v * v).to_f32()
+                    for x in 0..step {
+                        let light = 1.0 / (1.0 + (across[x] + v2) * 1.9)
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+                        // Grain, so that no edge shows between two tones.
+                        let grain = (seed >> 24).to_f32() / 256.0
+                        let tone = (from + span * light + grain).to_u8()
+                        if which == 0 { out.y.px[r * step + x] = tone } else if which == 1 { out.u.px[r * step + x] = tone } else { out.v.px[r * step + x] = tone }
+                    }
+                }
+            }
+            return move out
+        }
+        .Flat(color) => c.fill(c.bounds(), color, 1.0),
+        .Blend(a, b) => c.fill_across(a, b),
+        .Photo(p) => c.cover(p.picture, width, height, c.bounds()),
+    }
+    out.rows(c.rows())
+    move out
+}
+
+/// `text` in lines of at most `room` pixels.
+priv fn fold_words(text: str, face: truetype.Face, room: f64) -> Vec<str> {
+    let out: Vec<str> = []
+    let line: str = ""
+    for word in text.split(" ") {
+        if word.is_empty() { continue }
+        let more = if line.is_empty() { word.clone() } else { "$line $word" }
+        if !line.is_empty() && face.width(more) > room {
+            out.push(line.clone())
+            line = word.clone()
+        } else { line = move more }
+    }
+    if !line.is_empty() { out.push(move line) }
+    move out
+}
+
+/// The words of a note as they go under the window, with their number in the disc that the window has beside its mark.
+priv fn Drawing.words(d: Drawing, w: Words, plan: Plan, font: truetype.Font, fonts: Fonts) -> Sprite {
+    let u = plan.height.to_f64() / 1080.0
+    let t = d.shot.theme
+    let ink = match d.shot.page {
+        .Theme | .Clear => paint.readable(t.title, wall_tones(t).1),
+        _ => d.page_ink(t.title),
+    }
+    let disc = if w.number > 0 { 54.0 * u } else { 0.0 }
+    let gap = if w.number > 0 { 26.0 * u } else { 0.0 }
+    let room = plan.width.to_f64() - 300.0 * u - disc - gap
+    let size = 46.0
+    let face = truetype.Face.new(font, size * u)
+    let lines: Vec<str> = []
+    loop {
+        face = truetype.Face.new(font, size * u)
+        for c in "${w.text} ".chars() {
+            if face.has(c) || font.glyph_index(c) is .Some(_) {
+                let _ = face.load(font, c)
+                continue
+            }
+            for f in fonts.list { if !face.has(c) { let _ = face.load_in(f, c, size * u * cells_of(c).to_f64() * 0.55) } }
+            if !face.has(c) { let _ = face.load(font, c) }
+        }
+        lines = fold_words(w.text, face, room)
+        if lines.len().to_f64() * size * 1.28 <= 170.0 || size < 24.0 { break }
+        size -= 6.0
+    }
+    let leading = size * 1.28 * u
+    let widest = 0.0
+    for l in lines { widest = std.f64.max(widest, face.width(l)) }
+    let width = (std.f64.ceil((disc + gap + widest) / 32.0).to_u64() + 1) * 32
+    let tall = std.f64.max(leading * lines.len().to_f64(), disc)
+    let height = (std.f64.ceil(tall / 2.0).to_u64() + 3) * 2
+    let digits = truetype.Face.new(font, 31.0 * u)
+    let number = "${w.number}"
+    let _ = digits.load_text(font, "0123456789")
+    let both: Vec<paint.Canvas> = []
+    for ground in [paint.BLACK, paint.WHITE] {
+        let c = paint.Canvas.new(width, height, ground)
+        let first = 4.0 * u + if lines.len() == 1 { (tall - leading) / 2.0 } else { 0.0 }
+        if w.number > 0 {
+            let r = disc / 2.0
+            let cy = first + leading / 2.0
+            c.disc(r, cy, r, t.mark)
+            // Digits are about 0.7 of their size tall.
+            put(mut c, digits, number, r - digits.width(number) / 2.0, cy + 31.0 * u * 0.349, paint.readable(paint.WHITE, t.mark))
+        }
+        for i in 0..lines.len() { put(mut c, face, lines[i], disc + gap, first + leading * i.to_f64() + leading * 0.5 + size * u * 0.349, ink) }
+        both.push(move c)
+    }
+    let pixels: Vec<u32> = []
+    paint.see_through(both[0].rows(), both[1].rows(), mut pixels)
+    let middle = (FLOOR + 1080.0) / 2.0 - 4.0
+    Sprite.new((150.0 * u / 2.0).to_i64() * 2, ((middle * u - height.to_f64() / 2.0) / 2.0).to_i64() * 2, width, height, pixels)
+}
+
+/// Letters each as wide as it is.
+priv fn put(mut c: paint.Canvas, face: truetype.Face, text: str, x: f64, base: f64, ink: paint.Rgb) {
+    let pen = x
+    for code in text.chars() {
+        let g = face.glyph(code)
+        c.stamp(std.f64.round(pen).to_i64() + g.mask.left, std.f64.round(base).to_i64() + g.mask.top, g.mask.width, g.mask.coverage, ink)
+        pen += g.advance
+    }
+}

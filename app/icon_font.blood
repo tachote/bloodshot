@@ -8,3 +8,12 @@ fn icon_font() -> truetype.Font fails { Failure } {
         truetype.Font.parse(move ttf)?
     } catch { _ => fail broken("the embedded icon font does not parse") }
 }
+
+/// The font of the words of a film: IBM Plex Sans Medium.
+fn word_font() -> truetype.Font fails { Failure } {
+    try {
+        let packed: Vec<u8> = std.enc.base64_decode_vec(WORDS, .Standard)?
+        let ttf: Vec<u8> = std.compress.deflate.inflate_raw(packed, WORDS_SIZE)?
+        truetype.Font.parse(move ttf)?
+    } catch { _ => fail broken("the embedded word font does not parse") }
+}

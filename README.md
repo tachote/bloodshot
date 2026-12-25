@@ -6,7 +6,8 @@ libraries to install: a 60-line file takes 14 ms and 5 MB of memory.
 ![A TypeScript function on a sunset gradient](docs/images/gradient.png)
 
 It boxes the lines you talk about, blacks out secrets, colors diffs in the language of each file, explains
-HTTP exchanges step by step, and writes PNG, WebP, SVG or straight to the clipboard. It is written in [Blood](https://blood-lang.org), from [packages](#packages) you can use in your own programs.
+HTTP exchanges, terminal sessions and web pages step by step, and writes PNG, WebP, SVG, video or straight to the clipboard. It is written in
+[Blood](https://blood-lang.org), from [packages](#packages) you can use in your own programs.
 
 ## Install
 
@@ -131,6 +132,81 @@ notes[3]{note,message,line,text}:
   "3",response,"17","\"role\": \"admin\""
 ```
 
+## Terminal sessions
+
+```sh
+bloodshot term session.txt --note 'uid=0 => The command ran as root' -o term.png
+id 2>&1 | bloodshot term - --command id -o id.png
+```
+
+![A terminal with two commands, and a box around part of a log line](docs/images/term.png)
+
+It draws a session you saved, in the colors it had, and runs nothing itself. Progress bars and other lines that were
+printed over look as they ended. Lines that start with a prompt are commands, colored as shell code: `$ `,
+`user@host:~$ `, `PS C:\> ` and others, or yours with `--prompt`. Marks, `--redact`, `-n` and `-c` work as with code.
+
+## Pages
+
+```sh
+bloodshot page orders.png --url https://shop.example.com/orders \
+  --note '48,246,1554,403 => The site shows her the orders of others' -o page.png
+```
+
+![A screenshot of a list of orders in a browser window, with its address and a numbered box](docs/images/page.png)
+
+It sets a screenshot in a browser window with its address. bloodshot opens no page: the screenshot comes from your
+browser or its driver, and the address is your word. Places are `X,Y,WIDTH,HEIGHT` in pixels of the screenshot, for
+`--note`, `-m`, `--redact` and `--crop`. Without `--url` the window has a title, for an app or any other picture.
+
+## Video
+
+Name the output `.mp4`, and any of the commands above writes a video:
+
+```sh
+bloodshot auth.py -m cursor.execute -c 6 -o code.mp4 \
+  --note 'request.args => The name comes from the address' \
+  --note 'cursor.execute => It goes into the query as it came'
+```
+
+It tells the notes in their order, as someone who points at a screen would. The camera goes to the place a note talks
+about, a box takes that place while the rest dims, and the words come under the window, for as long as they take to
+read. Commands are typed, and their output and the responses come when a note first needs them: the window grows with
+them. A long file is no problem, since the camera goes down it. At the end it steps back, with every mark in sight.
+
+`bloodshot film` joins several in one video. Its list is the commands that draw them, one after another:
+
+```sh
+bloodshot orders.py -n 8-18 -o 1-code.png \
+  --note "'{email}' => It goes into the query as it came"
+bloodshot http exchange.http -o 2-http.png \
+  --note 'response:"count": 4812 => She gets the orders of every customer'
+bloodshot term session.txt -o 3-term.png --note 'line:4 => 4812 is the whole table'
+bloodshot page orders.png --url https://shop.example.com/orders -o 4-page.png \
+  --note '48,246,1554,403 => The site shows her the orders of others'
+```
+
+```sh
+sh case.sh                            # a picture per command
+bloodshot film case.sh -o case.mp4    # all of them in a video
+```
+
+[Watch the video](docs/images/case.mp4) of [this case](docs/case/case.sh). One window pushes the last one away, and
+the notes are numbered from the first picture to the last. The file is read, not run: a pipe or a
+variable in it is an error. The answer says when each scene starts.
+
+A video is 1920x1080 at 60 frames per second, and `--scale` goes from 1 (960x540) to 4 (3840x2160). It takes the light
+behind the window from the theme, or what `-b` says. `--speed 1.5` goes faster. There is no sound and no intro. The
+video is H.264, which browsers, phones and chats play,
+and it needs no ffmpeg: [`flatmp4`](pkg/flatmp4) writes it.
+
+| The case above, with its four scenes | Time | Memory | Video |
+|---|---|---|---|
+| bloodshot | **2.0 s** | **276 MB** | 58 s of 1920x1080 at 60 fps, 13.4 MB |
+| taker 0.4.0 | 23.0 s | 1077 MB | 30 s of 2422x1040, 1.8 MB |
+
+Median of 7 and 3 runs, on 12 threads. taker does more in its videos, such as voices and subtitles, and its files are
+smaller: it encodes with ffmpeg.
+
 ## Compared with others
 
 Median of 15 runs and peak memory for the usual picture of each tool with line numbers (Ryzen 5 7600,
@@ -154,16 +230,18 @@ a photograph as the background, bloodshot takes 63 ms and 13 MB, and silicon 261
 | Box columns or a text | yes | whole lines | yes | no | whole lines | no |
 | Black out secrets | yes | no | yes | no | no | no |
 | PNG, WebP, SVG | all | PNG | PNG | PNG | PNG, SVG | all |
+| Video | MP4 | no | MP4, WebM, GIF | no | no | no |
 | HTTP request and response | yes | no | yes | no | no | no |
-| Numbered explanations | HTTP | no | no | no | no | no |
+| Numbered explanations | yes | no | no | no | no | no |
 | Picture as background | yes | yes | no | no | no | no |
 | Clipboard | yes | yes | no | yes | yes | no |
-| Output of terminal programs | no | no | no | no | yes | yes |
+| Terminal sessions | saved ones | no | yes | no | yes | yes |
+| Screenshots in a browser window | yes | no | yes | no | no | no |
 
 carbon-now-cli is not in the race: it drives a browser that opens carbon.now.sh. The browser alone, with
 a blank page, takes 199 ms and 88 MB.
 
-Use something else to capture the output of a terminal program (**freeze**, **codesnap**), for a language
+Use something else to run a program and capture it in one go (**taker**, **freeze**, **codesnap**), for a language
 that `--list-languages` lacks, or for a page with sliders (Carbon, ray.so).
 
 ## Use it from an agent or a script
@@ -205,6 +283,7 @@ There is no session hook: bloodshot has no state worth adding to every conversat
 
 | Package | What it does | Depends on |
 |---|---|---|
+| [`flatmp4`](pkg/flatmp4) | Encodes MP4 videos of flat art that holds still or is seen by a camera that moves | |
 | [`flatpng`](pkg/flatpng) | Encodes PNGs of flat art, whole or in bands, with or without alpha | `huffman` |
 | [`flatwebp`](pkg/flatwebp) | The same for lossless WebP | `huffman` |
 | [`huffman`](pkg/huffman) | Makes Huffman codes and writes bits, for encoders | |
@@ -227,6 +306,10 @@ blood pkg add github:tachote/bloodshot@v0.1.0 --name flatpng --path pkg/flatpng
 
 - The highlighter goes by spelling, not by parsing, so unusual constructs can get the wrong color.
 - Text that is both bold and italic is drawn bold only.
+- A video holds 4096 pixels a side and has no transparent page. Its colors have half the resolution of the
+  picture, as in nearly every video.
+- `bloodshot term` draws the colors of the letters, not backgrounds, bold or underlines. A program that takes the whole
+  screen, such as an editor, does not come out as it looked.
 - A WebP holds 16383 pixels a side, some 330 lines at the usual size. PNG and SVG go further.
 - There is no shaping beyond ligatures: Arabic and Indic scripts, and emoji made of several others, come
   out in pieces.
@@ -253,6 +336,7 @@ Pushing a tag such as `v0.1.0` builds and publishes the programs.
 ## License
 
 [MIT](LICENSE). The fonts have their own: JetBrains Mono is under the
-[SIL Open Font License](pkg/jetbrains_mono/OFL.txt), and the icons are a subset of Symbols Nerd Font
+[SIL Open Font License](pkg/jetbrains_mono/OFL.txt), as is IBM Plex Sans, which writes the words of the videos
+([license](app/assets/LICENSE-ibm-plex.txt)), and the icons are a subset of Symbols Nerd Font
 ([Nerd Fonts licenses](app/assets/LICENSE-nerd-fonts.txt)). Part of the themes and the icon table come
 from [taker](https://github.com/tachote/taker).

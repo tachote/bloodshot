@@ -26,6 +26,24 @@ pub struct Shot {
     /// Something else for the footnote to say, or empty.
     pub remark: str
     pub layout: Layout
+    /// What the bar of the window says as an address, or empty for a title.
+    pub address: str = ""
+    /// Number of the first note.
+    pub first_note: u64 = 1
+    /// Size of the film it is a scene of, 1 to 4, or 0 for a still picture. Then there is only the window, with none of what
+    /// a film draws by itself.
+    pub film: u64 = 0
+}
+
+/// A screenshot at its final size, to be drawn instead of a text.
+pub struct Screen {
+    pub width: u64
+    pub height: u64
+    /// `0xBBGGRR`, row by row. What is hidden is black here already.
+    pub pixels: Vec<u32>
+    /// The areas to box, from its top-left corner, and which note, from 1, talks about each, or 0.
+    pub areas: Vec<(u64, Box)>
+    pub hidden: u64
 }
 
 /// Where the second part goes.
@@ -48,6 +66,7 @@ pub struct Part {
     /// Leave out what is far from the marks in very long lines.
     pub cut: bool
     pub head: Option<Head>
+    pub screen: Option<Screen> = .None
 }
 
 /// What a bar above a part says it is.
@@ -88,6 +107,23 @@ pub struct Drawing {
     priv tab_h: i64
     /// How far a glyph may reach out of its row.
     priv overhang: i64
+    /// What part of the story is in sight.
+    priv scene: Scene
+}
+
+/// A moment of the story that the notes tell.
+@derive(Copy, Eq, Show)
+pub struct Scene {
+    /// The note being told, with the rest dimmed, or 0.
+    pub note: u64
+    /// How many notes were told, this one included.
+    pub told: u64
+    /// The last step in sight: an answer comes after what it answers.
+    pub step: u64
+    /// Whether the story is over and everything shows its marks, as in a still picture.
+    pub over: bool
+    /// Whether not even the first step came yet.
+    pub blank: bool = false
 }
 
 /// A part in its place.
@@ -95,10 +131,13 @@ priv struct Pane {
     source: Source
     hidden: Vec<Region>
     head: Option<Head>
+    screen: Option<Screen>
     rows: Vec<Placed>
     marks: Vec<Box>
     redactions: Vec<Box>
     pins: Vec<Pin>
+    /// The box of each mark on each row, and the note it belongs to, or 0.
+    places: Vec<(u64, u64, Box)>
     /// Lines of the source in sight.
     visible: u64
     /// Where its head starts, and where its room ends.
@@ -159,6 +198,8 @@ const ICON_PROBE: u32 = 0xF07D3
 priv const DROP: i64 = 26
 /// How far `--focus` takes a line toward the background.
 const FADE: f64 = 0.68
+/// The same for a screenshot, which still has to be recognized.
+const VEIL: f64 = 0.6
 
 /// Turns the sizes above into pixels.
 @derive(Copy)
@@ -180,11 +221,13 @@ priv enum Row {
     Cut(u64)
     /// Cells `from..to` of a line. Rows after the first of a wrapped line have `from > 0`.
     Text { line: u64, from: u64, to: u64 }
+    /// Rows of pixels of a screenshot, from this one on.
+    Slice(u64)
 }
 
 /// A row and its place in the picture.
 @derive(Copy)
-priv struct Placed { row: Row, y0: i64, y1: i64, marked: bool, redacted: bool, change: Change }
+priv struct Placed { row: Row, y0: i64, y1: i64, marked: bool, redacted: bool, change: Change, step: u64 }
 
 /// Where a mark or a redaction falls, in the picture's pixels.
 @derive(Copy, Eq)
@@ -268,7 +311,7 @@ fn break_at(l: Line, from: u64, w: u64, redactions: [Region]) -> u64 {
 priv fn rect(x0: i64, y0: i64, x1: i64, y1: i64) -> paint.Rect { paint.Rect { x0, y0, x1, y1 } }
 
 /// Joins boxes that touch: first along a row, then down the rows when they span the same columns.
-priv fn joined(move boxes: Vec<Box>) -> Vec<Box> {
+fn joined(move boxes: Vec<Box>) -> Vec<Box> {
     boxes.sort_by { a, b => if a.y0 != b.y0 { a.y0.cmp(b.y0) } else { a.x0.cmp(b.x0) } }
     let wide: Vec<Box> = []
     for b in boxes {
@@ -387,15 +430,18 @@ pub fn arrange(move parts: Vec<Part>, move shot: Shot, fonts: Fonts) -> Drawing 
                 x = margin
             } else { x += z.px(DIVIDER) }
         }
-        let pane = lay_out(move p, frames[panes.len()], code, z, x, top, top + tab_h + z.px(PAD_Y), line_h)
+        let first = if panes.len() > 0 { last_step(panes) + 1 } else { 0 }
+        let pane = if p.screen is .Some(_) { lay_out_screen(move p, frames[panes.len()], z, x, top + tab_h) } else { lay_out(move p, frames[panes.len()], code, z, x, top, top + tab_h + z.px(PAD_Y), line_h, first, shot.film > 0) }
         x = pane.x1
         bottom = std.num.max(bottom, pane.rows[pane.rows.len() - 1].y1)
         panes.push(move pane)
     }
-    for i in 0..panes.len() { panes[i].bottom = if stacked && i + 1 < panes.len() { panes[i + 1].top - z.px(DIVIDER) } else { bottom + z.px(PAD_Y) } }
-    let win = rect(margin, margin, x, bottom + z.px(PAD_Y))
+    // A screenshot reaches the edges of its window.
+    let foot = if panes[0].screen is .Some(_) { 0 } else { z.px(PAD_Y) }
+    for i in 0..panes.len() { panes[i].bottom = if stacked && i + 1 < panes.len() { panes[i + 1].top - z.px(DIVIDER) } else { bottom + foot } }
+    let win = rect(margin, margin, x, bottom + foot)
     let redactions: u64 = 0
-    for p in panes { redactions += p.redactions.len() }
+    for p in panes { redactions += p.redactions.len() + if p.screen is .Some(s) { s.hidden } else { 0 } }
 
     // The footnote and the caption sit under the window: they are about the picture, not in it.
     let outer_w = win.x1 + margin
@@ -411,12 +457,14 @@ pub fn arrange(move parts: Vec<Part>, move shot: Shot, fonts: Fonts) -> Drawing 
     if outer_h > MAX_HEIGHT {
         fail bad_input("the image would be ${outer_h}px tall, past the ${MAX_HEIGHT}px a browser opens", "Draw fewer lines with ${lines_option(heads)}, or only the marked ones with `-m \"<text>\" -c 4`")
     }
-    if outer_h > 8000 { warnings.push("the image is ${outer_h}px tall: ${if heads { "--nr, --ns" } else { "--lines" }} or --context would make it readable") }
+    if outer_h > 8000 && shot.film == 0 { warnings.push("the image is ${outer_h}px tall: ${if heads { "--nr, --ns" } else { "--lines" }} or --context would make it readable") }
 
+    let notes_told = notes.len()
+    let step = last_step(panes)
     let d = Drawing {
         width: outer_w.to_u64(), height: outer_h.to_u64(), warnings: move warnings,
         shot: move shot, panes: move panes, code: move code, small: move small, icons: move icons,
-        win, bar, line_h, tab_chrome, note: move note, note_h, caption: move caption, notes: move notes, z, margin, tab_h, overhang: 0,
+        win, bar, line_h, tab_chrome, note: move note, note_h, caption: move caption, notes: move notes, z, margin, tab_h, overhang: 0, scene: Scene { note: 0, told: notes_told, step, over: true },
     }
     if d.shot.ligatures { d.join_signs(fonts) }
     if d.shot.theme.bold | d.shot.theme.italic != 0 { d.dress(fonts) }
@@ -428,7 +476,7 @@ pub fn arrange(move parts: Vec<Part>, move shot: Shot, fonts: Fonts) -> Drawing 
 }
 
 /// The option that chooses lines, for a message.
-priv fn lines_option(heads: bool) -> str { (if heads { HTTP_OWN } else { CODE_OWN }).lines.clone() }
+fn lines_option(heads: bool) -> str { (if heads { HTTP_OWN } else { CODE_OWN }).lines.clone() }
 
 /// The measures of a pane, before it has a place.
 @derive(Copy)
@@ -447,6 +495,7 @@ priv fn most_pins(pins: [(u64, Region)]) -> u64 {
 
 /// The room a part takes: at least `need` pixels wide.
 priv fn measure(part: Part, shot: Shot, code: Face, z: Scale, need: i64, mut warnings: Vec<str>) -> Frame {
+    if part.screen is .Some(s) { return Frame { gutter: 0, code_x: 0, wrap: .None, visible: 1, width: s.width.to_i64() } }
     let source = part.source
     let digits = "${source.lines[source.lines.len() - 1].number}".len().to_i64()
     let pins = most_pins(part.pins).to_i64() * (z.px(PIN) + z.px(PIN_GAP))
@@ -475,9 +524,10 @@ priv fn measure(part: Part, shot: Shot, code: Face, z: Scale, need: i64, mut war
     Frame { gutter, code_x, wrap, visible, width: std.num.min(max_width, std.num.max(code_x + cells.to_i64() * code.advance + z.px(PAD_X), need)) }
 }
 
-/// Places the lines of one part from `y` on, in a pane whose corner is at `x0` and `top`.
-priv fn lay_out(move part: Part, frame: Frame, code: Face, z: Scale, x0: i64, top: i64, y: i64, line_h: i64) -> Pane {
-    let Part { source, shown, marks, redactions, pins, cut, head } = move part
+/// Places the lines of one part from `y` on, in a pane whose corner is at `x0` and `top`. With `tight`, the mark of a whole
+/// line is as wide as its text.
+priv fn lay_out(move part: Part, frame: Frame, code: Face, z: Scale, x0: i64, top: i64, y: i64, line_h: i64, first: u64, tight: bool) -> Pane {
+    let Part { source, shown, marks, redactions, pins, cut, head, .. } = move part
     let Frame { gutter, code_x, wrap, visible, width } = frame
     let rows = rows_of(source, shown, wrap, redactions, marks, cut)
     let x1 = x0 + width
@@ -488,7 +538,9 @@ priv fn lay_out(move part: Part, frame: Frame, code: Face, z: Scale, x0: i64, to
     let placed: Vec<Placed> = []
     let mark_boxes: Vec<Box> = []
     let redact_boxes: Vec<Box> = []
+    let places: Vec<(u64, u64, Box)> = []
     let y = y
+    let step = first
     for r in rows {
         let y1 = y + if r is .Text { .. } { line_h } else { z.px(GAP_ROW) }
         let marked = false
@@ -497,15 +549,24 @@ priv fn lay_out(move part: Part, frame: Frame, code: Face, z: Scale, x0: i64, to
         if r is .Text { line, from, to } {
             let number = source.lines[line].number
             change = source.lines[line].change
+            step = first + source.lines[line].step
             for m in marks {
                 if m.line != number { continue }
-                if m.whole {
-                    mark_boxes.push(Box { x0: x0 + z.px(MARK_BAR), x1: x1 - z.px(12), y0: y, y1 })
-                    marked = true
-                } else if span_box(m, from, to, x0 + code_x, code.advance, z.px(MARK_PAD), y, y1) is .Some(b) {
-                    mark_boxes.push(b)
-                    marked = true
+                let start = from
+                while tight && start < to && source.lines[line].cells[start].code == ' ' { start += 1 }
+                let b: Option<Box> = if m.whole && tight && start < to {
+                    .Some(Box { x0: x0 + code_x + (start - from).to_i64() * code.advance - z.px(MARK_PAD), x1: x0 + code_x + (to - from).to_i64() * code.advance + z.px(MARK_PAD), y0: y, y1 })
+                } else if m.whole { .Some(Box { x0: x0 + z.px(MARK_BAR), x1: x1 - z.px(12), y0: y, y1 }) } else { span_box(m, from, to, x0 + code_x, code.advance, z.px(MARK_PAD), y, y1) }
+                let .Some(b) = b else { continue }
+                mark_boxes.push(b)
+                marked = true
+                let owned = false
+                for (note, n) in pins {
+                    if n != m { continue }
+                    owned = true
+                    if !places.contains((note, placed.len(), b)) { places.push((note, placed.len(), b)) }
                 }
+                if !owned { places.push((0, placed.len(), b)) }
             }
             let pin_x = x0 + z.px(MARK_BAR) + z.px(PIN_GAP)
             for (note, m) in pins {
@@ -523,14 +584,63 @@ priv fn lay_out(move part: Part, frame: Frame, code: Face, z: Scale, x0: i64, to
                 if span_box(m, from, to, x0 + code_x, code.advance, z.px(MARK_PAD), y, y1) is .Some(b) { redact_boxes.push(b) }
             }
         }
-        placed.push(Placed { row: r, y0: y, y1, marked, redacted, change })
+        placed.push(Placed { row: r, y0: y, y1, marked, redacted, change, step })
         y = y1
     }
     Pane {
-        source: move source, hidden: move redactions, head: move head, rows: move placed,
-        marks: joined(move mark_boxes), redactions: joined(move redact_boxes), pins: move pinned, visible, top, bottom: y, x0, x1, gutter, code_x,
+        source: move source, hidden: move redactions, head: move head, screen: .None, rows: move placed,
+        marks: joined(move mark_boxes), redactions: joined(move redact_boxes), pins: move pinned, places: move places, visible, top, bottom: y, x0, x1, gutter, code_x,
     }
 }
+
+/// Places a screenshot from `y` on, in a window whose left edge is at `x0`.
+priv fn lay_out_screen(move part: Part, frame: Frame, z: Scale, x0: i64, y: i64) -> Pane {
+    let Part { source, head, screen, .. } = move part
+    let height = if screen is .Some(s) { s.height } else { 0 }
+    let rows: Vec<Placed> = []
+    let at: u64 = 0
+    while at < height {
+        let to = std.num.min(at + BAND.to_u64(), height)
+        rows.push(Placed { row: .Slice(at), y0: y + at.to_i64(), y1: y + to.to_i64(), marked: false, redacted: false, change: .None, step: 0 })
+        at = to
+    }
+    let marks: Vec<Box> = []
+    let pins: Vec<Pin> = []
+    let places: Vec<(u64, u64, Box)> = []
+    let side = z.px(PIN)
+    if screen is .Some(s) {
+        for (note, a) in s.areas {
+            // With some air, because the areas that a page gives are tight.
+            let air = z.px(MARK_PAD * 2)
+            let b = Box { x0: x0 + std.num.max(a.x0 - air, 0), x1: std.num.min(x0 + a.x1 + air, x0 + frame.width), y0: y + std.num.max(a.y0 - air, 0), y1: y + std.num.min(a.y1 + air, height.to_i64()) }
+            marks.push(b)
+            places.push((note, 0, b))
+            if note == 0 { continue }
+            // On the corner of its box, or beside the pins that got there first.
+            let top = std.num.max(b.y0 - side * 3 / 4, y)
+            let left = std.num.max(b.x0 - side * 3 / 4, x0)
+            while pins.view_of().any({ p => p.y0 == top && p.x < left + side && p.x + side > left }) { left += side + z.px(PIN_GAP) }
+            pins.push(Pin { note, x: left, y0: top, y1: top + side })
+        }
+    }
+    Pane {
+        source: move source, hidden: [], head: move head, screen: move screen, rows: move rows, marks: move marks, redactions: [], pins: move pins, places: move places,
+        visible: 1, top: y, bottom: y + height.to_i64(), x0, x1: x0 + frame.width, gutter: 0, code_x: 0,
+    }
+}
+
+/// The step that ends the story of `panes`.
+fn last_step(panes: [Pane]) -> u64 {
+    let last: u64 = 0
+    for p in panes { for r in p.rows { last = std.num.max(last, r.step) } }
+    last
+}
+
+/// How wide and how tall the window is.
+pub fn Drawing.window(d: Drawing) -> (u64, u64) { (d.win.width().to_u64(), d.win.height().to_u64()) }
+
+/// How wide and how tall the picture or the film is.
+pub fn Drawing.size(d: Drawing) -> (u64, u64) { if d.shot.film > 0 { (960 * d.shot.film, 540 * d.shot.film) } else { (d.width, d.height) } }
 
 /// Boxes drawn around marks.
 pub fn Drawing.marks(d: Drawing) -> u64 {
@@ -542,7 +652,7 @@ pub fn Drawing.marks(d: Drawing) -> u64 {
 /// Boxes drawn over hidden text.
 pub fn Drawing.redactions(d: Drawing) -> u64 {
     let n: u64 = 0
-    for p in d.panes { n += p.redactions.len() }
+    for p in d.panes { n += p.redactions.len() + if p.screen is .Some(s) { s.hidden } else { 0 } }
     n
 }
 
@@ -628,6 +738,7 @@ priv fn Drawing.load_glyphs(mut d: Drawing, fonts: Fonts) fails { Failure } {
     let _ = d.icons.load(icon_ttf, CLOSE)
     d.code.load_text(fonts, "0123456789↩…+-")
     d.code.load_text(fonts, d.shot.title)
+    d.small.load_text(fonts, d.shot.address)
     for text in d.caption { d.code.load_text(fonts, text) }
     d.small.load_text(fonts, "…")
     d.small.load_text(fonts, d.note)
@@ -646,6 +757,7 @@ priv fn Drawing.load_glyphs(mut d: Drawing, fonts: Fonts) fails { Failure } {
             match p.row {
                 .Gap(n) => d.small.load_text(fonts, gap_label(n)),
                 .Cut(n) => d.small.load_text(fonts, cut_label(n)),
+                .Slice(_) => (),
                 .Fold { from, to } => d.small.load_text(fonts, "${fold_label(pane.source, from, to)}+0123456789"),
                 .Text { line, from, to } => {
                     let l = pane.source.lines[line]
@@ -673,6 +785,7 @@ pub fn Drawing.paint(d: Drawing, mut c: paint.Canvas) { d.paint_on(mut c, .None)
 priv fn Drawing.paint_on(d: Drawing, mut c: paint.Canvas, ground: Option<paint.Rgb>) {
     let under = d.frame(mut c, ground)
     d.content(mut c)
+    if d.shot.film > 0 { return }
     c.stroke_rounded(d.win, d.z.f(CORNER), d.z.f(1), d.shot.theme.border)
     c.round_corners(under)
     d.below(mut c)
@@ -696,7 +809,9 @@ priv fn Painter.new(d: Drawing, ground: Option<paint.Rgb>) -> Painter {
     backdrop.move_down(steady, 1)
     let _ = d.frame(mut backdrop, ground)
     let rows = d.longest().rows
-    Painter { ground, steady, settled: rows[rows.len() - 1].y1, backdrop: move backdrop, band: paint.Canvas.new(d.width, 0, paint.BLACK) }
+    // Nor do the round corners of a window whose rows go on to its lower edge.
+    let settled = std.num.min(rows[rows.len() - 1].y1, d.win.y1 - d.z.px(CORNER))
+    Painter { ground, steady, settled, backdrop: move backdrop, band: paint.Canvas.new(d.width, 0, paint.BLACK) }
 }
 
 /// Whether rows `y..to` hold part of the head of a pane under another.
@@ -714,6 +829,7 @@ priv fn Painter.paint(mut p: Painter, d: Drawing, y: i64, to: i64) {
     }
     p.band.fill_rows(p.backdrop)
     d.content(mut p.band)
+    if d.shot.film > 0 { return }
     let line = d.z.px(1)
     p.band.fill(rect(d.win.x0, y, d.win.x0 + line, to), d.shot.theme.border, 1.0)
     p.band.fill(rect(d.win.x1 - line, y, d.win.x1, to), d.shot.theme.border, 1.0)
@@ -742,17 +858,19 @@ priv fn Drawing.is_deep(d: Drawing) -> bool { d.shot.shadow && d.margin >= d.z.p
 /// Whether the panes go one under another.
 fn Drawing.is_stacked(d: Drawing) -> bool { d.panes.len() > 1 && d.panes[1].top > d.panes[0].top }
 
-priv fn Drawing.is_clear(d: Drawing) -> bool { d.shot.page is .Clear }
+fn Drawing.is_clear(d: Drawing) -> bool { d.shot.page is .Clear }
 
 /// Paints the picture from the top and hands over its pixels in bands, each after a copy of the row before.
-priv fn Drawing.each_band(d: Drawing, take: ([u32]) -> ()) {
+fn Drawing.each_band(d: Drawing, take: ([u32]) -> ()) { d.each_band_to(d.height.to_i64(), take) }
+
+/// The same with only the rows above `end`.
+fn Drawing.each_band_to(d: Drawing, end: i64, take: ([u32]) -> ()) {
     // What a clear page lets through shows in the difference between a black page and a white one.
     let clear = d.is_clear()
     let painters: Vec<Painter> = [Painter.new(d, if clear { .Some(paint.BLACK) } else { .None })]
     if clear { painters.push(Painter.new(d, .Some(paint.WHITE))) }
     let merged: Vec<u32> = []
 
-    let end = d.height.to_i64()
     // The rows of the longest pane, or of all of them when they are one under another.
     let rows: Vec<(i64, i64)> = []
     if d.is_stacked() {
@@ -823,7 +941,7 @@ priv fn Drawing.frame(d: Drawing, mut c: paint.Canvas, ground: Option<paint.Rgb>
     if d.shot.window && c.shows(win.y0, oy) { d.window_bar(mut c) }
     if d.shot.tab && c.shows(oy, oy + d.tab_h) { d.tab_bar(mut c, oy) }
     for p in d.panes {
-        if p.head is .Some(h) && c.shows(p.top, p.top + d.tab_h) { d.head_bar(mut c, p, h) }
+        if d.head(p) is .Some(h) && c.shows(p.top, p.top + d.tab_h) { d.head_bar(mut c, p, h) }
         if d.shot.numbers { c.fill(rect(p.x0 + p.gutter, p.top + d.tab_h, p.x0 + p.gutter + z.px(1), p.bottom), t.gutter_rule, 1.0) }
         if p.x0 > win.x0 { c.fill(rect(p.x0 - z.px(DIVIDER), oy, p.x0, win.y1), t.border, 1.0) }
         if p.top > oy { c.fill(rect(p.x0, p.top - z.px(DIVIDER), p.x1, p.top), t.border, 1.0) }
@@ -833,10 +951,11 @@ priv fn Drawing.frame(d: Drawing, mut c: paint.Canvas, ground: Option<paint.Rgb>
 
 /// The code, its marks and its redactions.
 priv fn Drawing.content(d: Drawing, mut c: paint.Canvas) {
-    for p in d.panes { d.pane_content(mut c, p) }
+    for p in d.panes { d.pane_content(mut c, p, d.until(p)) }
 }
 
-priv fn Drawing.pane_content(d: Drawing, mut c: paint.Canvas, pane: Pane) {
+/// What a pane has above `until`: the rest is still to come.
+priv fn Drawing.pane_content(d: Drawing, mut c: paint.Canvas, pane: Pane, until: i64) {
     let t = d.shot.theme
     let z = d.z
     let code_left = if d.shot.numbers { pane.x0 + pane.gutter + z.px(1) } else { pane.x0 }
@@ -848,16 +967,18 @@ priv fn Drawing.pane_content(d: Drawing, mut c: paint.Canvas, pane: Pane) {
         c.fill(rect(pane.x0, p.y0, pane.x0 + z.px(MARK_BAR), p.y1), t.mark, 1.0)
     }
     for b in pane.marks {
-        if c.shows(b.y0, b.y1) { c.fill_rounded(rect(b.x0, b.y0, b.x1, b.y1), mark_corner, t.mark_fill, 1.0) }
+        if c.shows(b.y0, b.y1) && pane.screen is .None { c.fill_rounded(rect(b.x0, b.y0, b.x1, b.y1), mark_corner, t.mark_fill, 1.0) }
     }
 
     let diff = pane.source.language == "diff"
     let number_x = pane.x0 + pane.gutter - z.px(GUTTER_RIGHT)
     for p in pane.rows {
+        if p.y0 >= until { break }
         if !c.shows(p.y0 - d.overhang, p.y1 + d.overhang) { continue }
         match p.row {
             .Gap(n) => d.gap_row(mut c, pane, p.y0, gap_label(n)),
             .Cut(n) => d.gap_row(mut c, pane, p.y0, cut_label(n)),
+            .Slice(_) => d.slice(mut c, pane, p),
             .Fold { from, to } => d.gap_row(mut c, pane, p.y0, d.fold_text(pane, from, to)),
             .Text { line, from, to } => {
                 let l = pane.source.lines[line]
@@ -881,24 +1002,40 @@ priv fn Drawing.pane_content(d: Drawing, mut c: paint.Canvas, pane: Pane) {
                     let cell = l.cells[i]
                     // A hidden character is never drawn, not even under its box.
                     if cell.code == ' ' || cell.code == REST || (p.redacted && is_redacted(pane.hidden, l.number, i)) { continue }
-                    let ink = if fade > 0.0 { paint.mix(t.ink(cell.tone), t.background, fade) } else { t.ink(cell.tone) }
+                    let ink = if fade > 0.0 { paint.mix(t.shade(cell), t.background, fade) } else { t.shade(cell) }
                     d.code.draw_any(mut c, cell.code, pane.x0 + pane.code_x + (i - from).to_i64() * d.code.advance, base, ink, t.background, fade)
                 }
             }
         }
     }
 
-    for b in pane.marks {
+    for b in if d.shot.film > 0 { [] } else { pane.marks.clone() } {
         if c.shows(b.y0, b.y1) { c.stroke_rounded(rect(b.x0, b.y0, b.x1, b.y1), mark_corner, z.f(MARK_BORDER), t.mark) }
     }
     for p in pane.pins {
-        if c.shows(p.y0, p.y1) { d.draw_pin(mut c, p.note, p.x, p.y0, p.y1) }
+        if c.shows(p.y0, p.y1) && p.y0 < until && d.tells(p.note) { d.draw_pin(mut c, p.note, p.x, p.y0, p.y1) }
     }
     for b in pane.redactions {
-        if !c.shows(b.y0, b.y1) { continue }
-        let box = rect(b.x0, b.y0 + z.px(5), b.x1, b.y1 - z.px(5))
+        if !c.shows(b.y0, b.y1) || b.y0 >= until { continue }
+        let box = rect(b.x0, b.y0 + z.px(5), b.x1, std.num.min(b.y1, until) - z.px(5))
         c.fill_rounded(box, mark_corner, paint.BLACK, 1.0)
         c.stroke_rounded(box, mark_corner, z.f(1), t.border)
+    }
+}
+
+/// Some rows of a screenshot. With `--focus`, all but the boxes steps back.
+priv fn Drawing.slice(d: Drawing, mut c: paint.Canvas, pane: Pane, p: Placed) {
+    let .Some(s) = pane.screen else { return }
+    let all = rect(pane.x0, p.y0, pane.x1, p.y1)
+    let y = pane.rows[0].y0
+    c.paste(pane.x0, y, s.width, s.pixels, all, d.shot.theme.background, if d.shot.focus { VEIL } else { 0.0 })
+    if !d.shot.focus { return }
+    // Not the corners, which are round.
+    let r = d.z.px(MARK_CORNER) / 2
+    for b in pane.marks {
+        for (dx, dy) in [(r, 0i64), (0i64, r)] {
+            c.paste(pane.x0, y, s.width, s.pixels, rect(b.x0 + dx, std.num.max(b.y0 + dy, p.y0), b.x1 - dx, std.num.min(b.y1 - dy, p.y1)), d.shot.theme.background, 0.0)
+        }
     }
 }
 
@@ -906,7 +1043,7 @@ priv fn Drawing.pane_content(d: Drawing, mut c: paint.Canvas, pane: Pane) {
 fn Drawing.pin(d: Drawing, note: u64, x: i64, y0: i64, y1: i64) -> (paint.Rect, str, i64, i64, paint.Rgb) {
     let side = d.z.px(PIN)
     let top = y0 + (y1 - y0 - side) / 2
-    let text = "$note"
+    let text = "${note + d.shot.first_note - 1}"
     let left = x + (side - d.small.width(text)) / 2
     (rect(x, top, x + side, top + side), move text, left, d.small.baseline(top, side), paint.readable(paint.WHITE, d.shot.theme.mark))
 }
@@ -930,7 +1067,7 @@ fn Drawing.page_ink(d: Drawing, ink: paint.Rgb) -> paint.Rgb {
 }
 
 /// Where the footnote and the caption start, from the left and from the top.
-fn Drawing.below_at(d: Drawing) -> (i64, i64) { (d.margin + d.z.px(GUTTER_LEFT), d.win.y1 + std.num.min(d.margin, d.z.px(MARGIN))) }
+fn Drawing.below_at(d: Drawing) -> (i64, i64) { (d.win.x0 + d.z.px(GUTTER_LEFT), d.win.y1 + std.num.min(d.margin, d.z.px(MARGIN))) }
 
 /// The footnote and the caption.
 priv fn Drawing.below(d: Drawing, mut c: paint.Canvas) {
@@ -946,9 +1083,11 @@ priv fn Drawing.below(d: Drawing, mut c: paint.Canvas) {
     }
     if d.caption.len() > 0 { y += d.z.px(12) }
     for i in 0..d.notes.len() {
+        if i >= d.scene.told { break }
         if c.shows(y, y + d.line_h) { d.draw_pin(mut c, i + 1, x, y, y + d.line_h) }
         for text in d.notes[i] {
-            d.code.draw(mut c, text, x + d.z.px(PIN + CODE_GAP), d.code.baseline(y, d.line_h), d.page_ink(t.title))
+            // What was read steps back.
+            d.code.draw(mut c, text, x + d.z.px(PIN + CODE_GAP), d.code.baseline(y, d.line_h), d.page_ink(if d.tells(i + 1) || d.scene.note == 0 { t.title } else { t.line_number }))
             y += d.line_h
         }
     }
@@ -1093,6 +1232,42 @@ fn Drawing.window_title(d: Drawing) -> (str, i64) {
     (move name, x)
 }
 
+/// The address in the bar of a window: its box, its words with their places and colors, and their baseline.
+struct Address { shape: paint.Rect, words: Vec<(str, i64, paint.Rgb)>, base: i64 }
+
+/// The host stands out, as in a browser, and what does not fit goes from the end.
+fn Drawing.address(d: Drawing) -> Address {
+    let t = d.shot.theme
+    let z = d.z
+    let side = z.px(8)
+    let shape = rect(d.win.x0 + z.px(100), d.win.y0 + side, d.win.x1 - z.px(28), d.win.y0 + d.bar - side)
+    let all = d.shot.address
+    let start = if all.contains("://") { (all.find("://") ?? 0) + 3 } else { 0 }
+    let end = start
+    while end < all.len() && all.byte(end) != '/' && all.byte(end) != '?' && all.byte(end) != '#' { end += 1 }
+    let quiet = paint.readable(t.line_number, t.background)
+    let words: Vec<(str, i64, paint.Rgb)> = []
+    let x = shape.x0 + z.px(18)
+    let room = shape.x1 - z.px(18)
+    for (text, ink) in [(all[0..start].clone(), quiet), (all[start..end].clone(), t.title), (all[end..].clone(), quiet)] {
+        let cells = (std.num.max(room - x, 0) / d.small.advance).to_u64()
+        let shown = text.clone()
+        if text_cells(text) > cells {
+            shown = ""
+            for c in text.chars() {
+                if text_cells(shown) + 2 > cells { break }
+                if std.text.Char.check(c) is .Some(c) { shown.push_char(c) }
+            }
+            shown.push("…")
+        }
+        let width = d.small.width(shown)
+        words.push((move shown, x, ink))
+        x += width
+        if text_cells(text) > cells { break }
+    }
+    Address { shape, words: move words, base: d.small.baseline(shape.y0, shape.height()) }
+}
+
 priv fn Drawing.window_bar(d: Drawing, mut c: paint.Canvas) {
     let t = d.shot.theme
     let z = d.z
@@ -1104,6 +1279,12 @@ priv fn Drawing.window_bar(d: Drawing, mut c: paint.Canvas) {
     for color in LIGHTS {
         c.disc(cx, cy, 6.5 * z.k, paint.rgb(color))
         cx += z.f(21)
+    }
+    if !d.shot.address.is_empty() {
+        let a = d.address()
+        c.fill_rounded(a.shape, a.shape.height().to_f64() / 2.0, t.background, 1.0)
+        for (text, x, ink) in a.words { d.small.draw(mut c, text, x, a.base, ink) }
+        return
     }
     let (name, x) = d.window_title()
     d.small.draw(mut c, name, x, d.small.baseline(win.y0, d.bar), paint.readable(t.line_number, t.tab_bar))

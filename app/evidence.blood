@@ -14,28 +14,32 @@ priv const AROUND: u64 = 3
 pub struct Note {
     /// Whether it is in the request, or `.None` to look in both.
     pub request: Option<bool>
-    /// A text, or after `request:` or `response:` also a line spec.
+    /// Whether the place may be a line spec: it came after `line:`, `request:` or `response:`.
+    pub lines: bool
     pub place: str
     pub text: str
 }
 
 /// Reads `role=admin => The client picks its role`. The last arrow counts, so that the place can have others.
-pub fn Note.parse(spec: str) -> Note fails { Failure } {
-    let example = "Write the place, an arrow and the explanation: `--note 'role=admin => The client picks its role'`. The place is a text, or lines such as response:8"
+pub fn Note.parse(spec: str, http: bool) -> Note fails { Failure } {
+    let example = "Write the place, an arrow and the explanation: `--note 'role=admin => The client picks its role'`. The place is a text, or lines such as ${if http { "response:8" } else { "line:8-9" }}"
     let parts = spec.split(" => ")
     if parts.len() < 2 { fail usage("--note `$spec` has no ` => `", example) }
     let text = parts[parts.len() - 1].trim().clone()
     let place = spec[0..spec.len() - parts[parts.len() - 1].len() - 4].trim().clone()
     let request: Option<bool> = .None
-    for (name, which) in [("request:", true), ("response:", false)] {
-        if place.starts_with(name) {
-            request = .Some(which)
+    let lines = false
+    let sides: Vec<(str, Option<bool>)> = if http { [("request:", .Some(true)), ("response:", .Some(false))] } else { [("line:", .None)] }
+    for (name, which) in sides {
+        if place.starts_with(name) && (http || is_line_spec(place[name.len()..].trim())) {
+            request = which
+            lines = true
             place = place[name.len()..].trim().clone()
             break
         }
     }
     if text.is_empty() || place.is_empty() { fail usage("--note `$spec` lacks the place or the explanation", example) }
-    Note { request, place: move place, text: clean(text).0 }
+    Note { request, lines, place: move place, text: clean(text).0 }
 }
 
 priv fn is_line_spec(text: str) -> bool {
@@ -43,19 +47,19 @@ priv fn is_line_spec(text: str) -> bool {
     !text.starts_with("-") && !text.starts_with(":")
 }
 
-/// Where the note is in each source. `requests` says which of them are requests.
+/// Where the note is in each source. `requests` says which of them are requests, and is empty for code.
 pub fn Note.find(n: Note, sources: [Source], requests: [bool]) -> Vec<Vec<Region>> fails { Failure } {
     let place = as_drawn(n.place, sources)
     let out: Vec<Vec<Region>> = []
     let count: u64 = 0
     for i in 0..sources.len() {
-        let wanted = n.request is .None || n.request == .Some(requests[i])
-        let found: Vec<Region> = if !wanted { [] } else if n.request is .Some(_) && is_line_spec(n.place) { parse_regions(n.place, sources[i])? } else { find_text(place, sources[i], false) }
+        let wanted = n.request is .None || (requests.len() > 0 && n.request == .Some(requests[i]))
+        let found: Vec<Region> = if !wanted { [] } else if n.lines && is_line_spec(n.place) { parse_regions(n.place, sources[i])? } else { find_text(place, sources[i], false) }
         count += found.len()
         out.push(move found)
     }
     if count == 0 {
-        fail bad_input("--note `${n.place}` is not in the messages", "Text matches exactly, within one line of the picture: a long JSON body is indented first, unless --raw is there. `--text <file>.md` writes the lines to see them")
+        fail bad_input("--note `${n.place}` is not in the ${if requests.len() > 0 { "messages" } else { "input" }}", if requests.len() > 0 { "Text matches exactly, within one line of the picture: a long JSON body is indented first, unless --raw is there. `--text <file>.md` writes the lines to see them" } else { "Text matches exactly, upper and lower case included, and within one line. Lines go as line:8 or line:8-9" })
     }
     move out
 }
@@ -290,6 +294,46 @@ pub fn in_sight(line: Line, from: u64, to: u64, hidden: [Region]) -> str {
     move out
 }
 
+/// Where the notes are in each source, in `marks` too.
+pub fn pins_of(notes: [Note], sources: [Source], requests: [bool], mut marks: Vec<Vec<Region>>) -> Vec<Vec<(u64, Region)>> fails { Failure } {
+    let pins: Vec<Vec<(u64, Region)>> = [[] for _ in sources]
+    for n in 0..notes.len() {
+        let regions = notes[n].find(sources, requests)?
+        for i in 0..sources.len() {
+            for r in regions[i] {
+                pins[i].push((n + 1, r))
+                marks[i].push(r)
+            }
+        }
+    }
+    move pins
+}
+
+/// The places of the notes that `shown` holds. `message` says which source it is.
+pub fn places_of(source: Source, shown: [Shown], pins: [(u64, Region)], hidden: [Region], notes: [Note], message: str) -> Vec<Place> {
+    let out: Vec<Place> = []
+    for s in shown {
+        let .Line(k) = s else { continue }
+        let line = source.lines[k]
+        for (note, m) in pins {
+            if m.line != line.number { continue }
+            let text = in_sight(line, m.from, m.to, hidden).trim().clone()
+            if text.len() > 200 { text = "${text[0..text.floor_char_boundary(200)]}…" }
+            out.push(Place { note, message: message.clone(), line: m.line, text: move text, says: notes[note - 1].text.clone() })
+        }
+    }
+    move out
+}
+
+/// Puts the places in the order of the notes, and warns about the notes that have none in sight.
+pub fn settle(mut places: Vec<Place>, notes: u64, first: u64, mut warnings: Vec<str>) {
+    places.sort_by { a, b => a.note.cmp(b.note) }
+    for n in 1..notes + 1 {
+        if !places.view_of().any({ p => p.note == n }) { warnings.push("note ${n + first - 1} is outside what is shown") }
+    }
+    for i in 0..places.len() { places[i].note += first - 1 }
+}
+
 /// A place that a note talks about.
 @derive(std.Json)
 pub struct Place { pub note: u64, pub message: str, pub line: u64, pub text: str, pub says: str }
@@ -345,12 +389,12 @@ priv fn message_text(part: Part) -> str {
 }
 
 /// The whole evidence as Markdown.
-pub fn markdown(summary: str, caption: str, notes: [Note], places: [Place], parts: [Part], remark: str) -> str {
+pub fn markdown(summary: str, caption: str, notes: [Note], first: u64, places: [Place], parts: [Part], remark: str) -> str {
     let out = "# $summary\n\n"
     if !caption.is_empty() { out.push("$caption\n\n") }
     for i in 0..notes.len() {
-        out.push("${i + 1}. ${notes[i].text}\n")
-        for p in places { if p.note == i + 1 { out.push("   - ${p.message}, line ${p.line}: ${quoted(p.text)}\n") } }
+        out.push("${i + first}. ${notes[i].text}\n")
+        for p in places { if p.note == i + first { out.push("   - ${p.message}, line ${p.line}: ${quoted(p.text)}\n") } }
     }
     if notes.len() > 0 { out.push("\n") }
     out.push(std.text.join([message_text(p) for p in parts], "\n"))

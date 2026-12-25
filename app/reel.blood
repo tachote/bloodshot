@@ -1,0 +1,301 @@
+namespace bloodshot
+
+// A film is a list of the commands that draw its pictures. There is no other format to learn: each line can be run alone
+// to see its picture, and the list can be a shell script that writes them all.
+
+const FILM_ABOUT: str = "Join pictures of code, HTTP, terminals and pages in one video"
+
+@derive(cli.Command)
+@cli.Command(
+    name: "bloodshot film", version: "0.1.0", about: "Join several pictures in one MP4 that tells their notes in order: code, HTTP, terminals and pages",
+    after_help: "FILE has one bloodshot command per line, as you would type it to draw that picture. The -o of each is left out, so the same file is also a script that writes the pictures. A line can go on in the next one with \\ at its end, and # starts a comment. It runs nothing: a pipe or a variable is an error.\n\nExample, case.sh:\n  bloodshot auth.py -m cursor.execute -c 6 --note 'cursor.execute => The query runs as it came'\n  bloodshot http capture.http --note 'request:OR 1=1 => The condition goes in the name'\n  bloodshot term session.txt --note '4812 rows => The whole table came out'\n  bloodshot page admin.png --url https://a.example/admin --note '40,120,600,48 => And opens the panel'\n\n  bloodshot film case.sh -o case.mp4\n\nThe notes are numbered from the first picture to the last.",
+)
+pub struct FilmOptions {
+    @cli.Command(positional: true, value_name: "FILE", help: "List of commands, or - for standard input")
+    file: Option<str>
+    @cli.Command(section: "Look", short: "T", value_name: "NAME", last_wins: true, help: "Color theme of the pictures that do not choose one (default: vscode-dark)")
+    theme: Option<str>
+    @cli.Command(section: "Look", short: "b", value_name: "COLOR", last_wins: true, help: "Behind every window: a color, a gradient or a picture, as in `bloodshot --help`")
+    background: Option<str>
+    @cli.Command(section: "Look", value_name: "FONT", last_wins: true, help: "Font of every picture")
+    font: Option<str>
+    @cli.Command(section: "Look", value_name: "N", default: "2", last_wins: true, help: "Size of the video, 1 to 4: 2 is 1920x1080")
+    scale: u64
+    @cli.Command(section: "Output", short: "o", value_name: "PATH", default: "output.mp4", last_wins: true, help: "MP4 to write")
+    output: str
+    @cli.Command(section: "Output", value_name: "X", default: "1", last_wins: true, help: "Pace, 0.25 to 4: each note stays as long as it takes to read")
+    speed: f64
+    @cli.Command(section: "Output", help: "Check everything and report, without writing anything")
+    dry_run: bool
+    @cli.Command(section: "Output", help: "Answer in JSON, with every field, instead of TOON")
+    json: bool
+    @cli.Command(section: "Output", help: "Ignore the options kept in ~/.config/bloodshot/config")
+    no_config: bool
+}
+
+@derive(std.Json)
+pub struct FilmReport {
+    output: str
+    written: bool
+    width: u64
+    height: u64
+    seconds: f64
+    scenes: Vec<SceneReport>
+    warnings: Vec<str>
+}
+
+@derive(std.Json)
+pub struct SceneReport {
+    /// Second when it starts.
+    at: f64
+    /// Its line in the list.
+    line: u64
+    /// code, http, term or page.
+    kind: str
+    shows: str
+    /// The numbers of its notes, such as 3-5, or empty.
+    notes: str
+}
+
+/// A command of the list, and the line it starts on.
+@derive(Eq, Show)
+pub struct Order { pub line: u64, pub words: Vec<str> }
+
+/// Reads a list of commands with the quotes of a shell, but nothing that only a shell can do.
+pub fn parse_list(text: str) -> Vec<Order> fails { Failure } {
+    let out: Vec<Order> = []
+    let words: Vec<str> = []
+    let word: str = ""
+    // Whether a word is open: `''` is one, though empty.
+    let open = false
+    let quote: u32 = 0
+    let line: u64 = 1
+    let start: u64 = 1
+    let at: u64 = 0
+    let alone = "Each line is one bloodshot command. Put the character between single quotes if it is part of a text"
+    while at <= text.len() {
+        let ended = at == text.len()
+        let step = if ended { std.text.Decoded { c: std.text.Char('\n'), len: 1 } } else { std.text.decode_char(text, at) }
+        let c: u32 = step.c
+        let next: u8 = if at + 1 < text.len() { text.byte(at + 1) } else { 10 }
+        at += step.len
+        if quote != 0 {
+            if ended { fail usage("line $start of the list opens a quote and does not close it", "Close it with ${if quote == '"' { "\"" } else { "'" }}") }
+            if c == 10 { line += 1 }
+            if c == quote { quote = 0 } else if quote == '"' && c == '\\' && (next == '"' || next == '\\' || next == '$' || next == '`') {
+                word.push(text[at..at + 1])
+                at += 1
+            } else if quote == '"' && (c == '$' || c == '`') {
+                fail usage("line $line of the list has a variable or a command inside double quotes, and a film runs nothing", alone)
+            } else { word.push(text[at - step.len..at]) }
+            continue
+        }
+        if c == '\\' && at < text.len() {
+            // At the end of a line it joins the next one.
+            let wide: u64 = if text.byte(at) == 13 && at + 1 < text.len() && text.byte(at + 1) == 10 { 2 } else { 0 }
+            if wide == 2 || text.byte(at) == 10 {
+                at += std.num.max(wide, 1)
+                line += 1
+                continue
+            }
+            let taken = std.text.decode_char(text, at)
+            if words.len() == 0 && !open { start = line }
+            word.push(text[at..at + taken.len])
+            at += taken.len
+            open = true
+            continue
+        }
+        if c == ' ' || c == 9 || c == 13 || c == 10 {
+            if open {
+                words.push(word.clone())
+                word = ""
+                open = false
+            }
+            if c == 10 {
+                if words.len() > 0 && words[0] == "bloodshot" { words = words[1..].to_vec() }
+                if words.len() > 0 { out.push(Order { line: start, words: move words }) }
+                words = []
+                line += 1
+            }
+            continue
+        }
+        if c == '#' && !open {
+            while at < text.len() && text.byte(at) != 10 { at += 1 }
+            continue
+        }
+        if c == '|' || c == '>' || c == '<' || c == ';' || c == '&' || c == '$' || c == '`' {
+            fail usage("line $line of the list has a `${text[at - step.len..at]}`, and a film runs nothing", alone)
+        }
+        if words.len() == 0 && !open { start = line }
+        open = true
+        if c == '\'' || c == '"' { quote = c } else { word.push(text[at - step.len..at]) }
+    }
+    move out
+}
+
+/// A command of the list, understood.
+priv enum Take {
+    Code(Options)
+    Http(HttpOptions)
+    Term(TermOptions)
+    Page(PageOptions)
+}
+
+/// A picture of the film.
+priv struct Shoot { line: u64, take: Take, notes: u64, first: u64 }
+
+priv fn read_take(o: FilmOptions, order: Order, kept: [str]) -> Take fails { Failure, cli.Usage } {
+    // The theme goes first, so that what the picture says wins.
+    let usual: Vec<str> = ["-T", (o.theme ?? DEFAULT_THEME).clone()]
+    let name = order.words[0].clone()
+    let rest = if name == "http" || name == "term" || name == "page" { order.words[1..].to_vec() } else { order.words.clone() }
+    let all = match name {
+        "http" => args_for<HttpOptions>(kept).0,
+        "term" => args_for<TermOptions>(kept).0,
+        "page" => args_for<PageOptions>(kept).0,
+        "film" => fail usage("a film cannot be part of another", "Copy its lines here"),
+        _ => kept.to_vec(),
+    }
+    // A theme among the usual options is a choice too, unless this film has its own.
+    if o.theme is .Some(_) { all.append_move(move usual) } else {
+        usual.append_move(move all)
+        all = move usual
+    }
+    all.append_move(move rest)
+    match name {
+        "http" => .Http(cli.parse<HttpOptions>(all)?),
+        "term" => .Term(cli.parse<TermOptions>(all)?),
+        "page" => .Page(cli.parse<PageOptions>(all)?),
+        _ => .Code(cli.parse<Options>(all)?),
+    }
+}
+
+/// What all the pictures of a film share.
+priv fn Look.join(mut l: Look, o: FilmOptions, first: u64) {
+    l.scale = o.scale
+    l.first_note = first
+    if o.background is .Some(b) { l.background = .Some(b.clone()) }
+    if o.font is .Some(f) { l.font = .Some(f.clone()) }
+}
+
+/// Each picture is a scene of a film, and nothing is written on the way.
+priv fn no_output() -> Output { Output { output: .Some("film.mp4"), to_clipboard: false, speed: 1.0, dry_run: true, json: false, no_config: false } }
+
+/// Draws a picture. Returns what it shows, what went wrong and its fonts too.
+priv fn Shoot.draw(s: Shoot, o: FilmOptions) -> (Drawing, str, Vec<str>, Fonts) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure } {
+    match s.take {
+        .Code(take) => {
+            let take = take.clone()
+            take.out = no_output()
+            take.look.join(o, s.first)
+            let shows = (take.title ?? file_title(take.file)).clone()
+            let (report, drawing, fonts) = draw_code(take, "")?
+            (move drawing, move shows, report.warnings.clone(), move fonts)
+        }
+        .Http(take) => {
+            let take = take.clone()
+            take.out = no_output()
+            take.text = .None
+            take.look.join(o, s.first)
+            let (report, drawing, _, fonts) = draw_http(take, "")?
+            (move drawing, report.summary.clone(), report.warnings.clone(), move fonts)
+        }
+        .Term(take) => {
+            let take = take.clone()
+            take.out = no_output()
+            take.look.join(o, s.first)
+            let shows = (take.command ?? file_title(take.file)).clone()
+            let (report, drawing, fonts) = draw_term(take, "")?
+            (move drawing, move shows, report.warnings.clone(), move fonts)
+        }
+        .Page(take) => {
+            let take = take.clone()
+            take.out = no_output()
+            take.look.join(o, s.first)
+            let (report, drawing, fonts) = draw_page(take, "")?
+            let shows = if report.url.is_empty() { (take.title ?? file_title(take.file)).clone() } else { report.url.clone() }
+            (move drawing, move shows, report.warnings.clone(), move fonts)
+        }
+    }
+}
+
+priv fn Shoot.kind(s: Shoot) -> str { match s.take { .Code(_) => "code", .Http(_) => "http", .Term(_) => "term", .Page(_) => "page" } }
+
+priv fn Shoot.reads_input(s: Shoot) -> bool {
+    match s.take {
+        .Code(t) => t.file == .Some("-"),
+        .Http(t) => t.file == .Some("-") || t.request == .Some("-") || t.response == .Some("-"),
+        .Term(t) => t.file == .Some("-"),
+        .Page(t) => t.file == .Some("-"),
+    }
+}
+
+/// The bytes to print.
+fn run_film(o: FilmOptions, kept: [str]) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Failure } {
+    let file = o.file ?? { fail usage("no list of pictures", "Write a bloodshot command per line in a file, and pass it: `bloodshot film case.sh -o case.mp4`") }
+    if !o.output.ascii_lower_str().ends_with(".mp4") { fail usage("`${o.output}` is not an .mp4", "A film is a video: `-o case.mp4`. For the pictures, run each line of the list") }
+    if !(o.speed >= 0.25 && o.speed <= 4.0) { fail usage("--speed goes from 0.25 to 4", "1 is the usual pace") }
+    if o.scale == 0 || o.scale > 4 { fail usage("--scale goes from 1 to 4", "2 is the usual size, for high-density screens") }
+    if same_file(file, o.output) { fail usage("--output would overwrite the input", "Pass another path, such as `-o case.mp4`") }
+    let orders = parse_list(read_input(file)?)?
+    if orders.len() == 0 { fail bad_input("the list has no commands", "Write a bloodshot command per line, such as `bloodshot auth.py -n 1-20 --note '<text> => <what it shows>'`") }
+
+    let shoots: Vec<Shoot> = []
+    let first: u64 = 1
+    for order in orders {
+        let take = read_take(o, order, kept) catch {
+            Failure { status, message, help } => fail Failure { status, message: "line ${order.line} of the list: $message", help },
+            u => fail usage("line ${order.line} of the list: ${if u.code == 0 { "it only asks for help" } else { reason(u) }}", "Try the line alone: it must draw its picture"),
+        }
+        let notes = match take { .Code(t) => t.find.note.len(), .Http(t) => t.find.note.len(), .Term(t) => t.find.note.len(), .Page(t) => t.note.len() }
+        let s = Shoot { line: order.line, take: move take, notes, first }
+        if s.reads_input() { fail usage("line ${s.line} of the list reads standard input", "Save it in a file first") }
+        first += notes
+        shoots.push(move s)
+    }
+
+    let drawings: Vec<Drawing> = []
+    let fonts: Vec<Fonts> = []
+    let names: Vec<str> = []
+    let warnings: Vec<str> = []
+    for s in shoots {
+        let (drawing, shows, more, own) = s.drawn(o)?
+        for w in more { warnings.push("line ${s.line}: $w") }
+        drawings.push(move drawing)
+        names.push(move shows)
+        fonts.push(move own)
+    }
+    let (width, height) = drawings[0].size()
+
+    let scenes: Vec<SceneReport> = []
+    let seconds: f64 = 0.0
+    let lengths = plan_film(drawings, o.speed).seconds()
+    for i in 0..shoots.len() {
+        let s = shoots[i]
+        let notes = if s.notes == 0 { "" } else if s.notes == 1 { "${s.first}" } else { "${s.first}-${s.first + s.notes - 1}" }
+        scenes.push(SceneReport { at: seconds, line: s.line, kind: s.kind(), shows: names[i].clone(), notes })
+        seconds += lengths[i]
+    }
+    let report = FilmReport { output: o.output.clone(), written: !o.dry_run, width, height, seconds, scenes: move scenes, warnings: move warnings }
+    let video = if o.dry_run { [] } else { film(move drawings, fonts, o.speed)? }
+    if !o.dry_run {
+        std.sys.Fs.write_atomic(o.output, video) catch { _ => fail bad_input("cannot write `${o.output}`", "Check that its folder exists and that you may write there") }
+    }
+    std.bytes.of_str(if o.json { "${std.json.encode(report)}\n" } else { report.brief().show(false) })
+}
+
+/// The same as [[Shoot.draw]], and a failure says which line it is about.
+priv fn Shoot.drawn(s: Shoot, o: FilmOptions) -> (Drawing, str, Vec<str>, Fonts) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure } {
+    s.draw(o) catch { Failure { status, message, help } => fail Failure { status, message: "line ${s.line} of the list: $message", help } }
+}
+
+priv fn FilmReport.brief(r: FilmReport) -> Reply {
+    let out = Reply.new()
+    out.text("video", r.output)
+    if !r.written { out.flag("written", false) }
+    out.text("size", "${r.width}x${r.height}")
+    out.text("length", length_text(r.seconds))
+    out.table("scenes", ["at", "kind", "shows", "notes"], [[length_text(s.at), s.kind.clone(), s.shows.clone(), s.notes.clone()] for s in r.scenes])
+    if r.warnings.len() > 0 { out.list("warnings", r.warnings.clone()) }
+    move out
+}

@@ -4,7 +4,7 @@ const HTTP_ABOUT: str = "Draw an HTTP request beside its response"
 
 @derive(cli.Command)
 @cli.Command(
-    name: "bloodshot http", version: "0.1.0", about: "Draw an HTTP request and its response, or either one alone, as a PNG, a WebP or an SVG",
+    name: "bloodshot http", version: "0.1.0", about: "Draw an HTTP request and its response, or either one alone, as a PNG, a WebP, an SVG or an MP4",
     after_help: "Long JSON is indented, routine headers are folded and tall bodies are cut around the marks. Header names are written Like-This. --raw and --full undo it. Lines count as they are drawn.\n\nExamples:\n  bloodshot http capture.http --note 'role=admin => The client picks its role' --note 'response:\"role\" => The server obeys' -o http.png\n  bloodshot http -r request.http -s response.http -m access_token -o http.png --text http.md\n  curl -si https://example.com | bloodshot http - -o http.png",
 )
 pub struct HttpOptions {
@@ -22,8 +22,6 @@ pub struct HttpOptions {
     hr: Vec<str>
     @cli.Command(section: "Lines and marks", value_name: "SPEC", help: "Regions of the response to mark (repeatable)")
     hs: Vec<str>
-    @cli.Command(section: "Lines and marks", value_name: "'PLACE => TEXT'", help: "Mark PLACE with a number and explain it under the picture (repeatable, in the order of the story). PLACE is a text, or request:TEXT, response:TEXT, request:6, response:8:3-20")
-    note: Vec<str>
     @cli.Command(section: "Lines and marks", help: "Show every header and the whole body, long lines included")
     full: bool
     @cli.Command(section: "Lines and marks", help: "Leave JSON as it was sent, without indenting it")
@@ -55,6 +53,8 @@ pub struct HttpReport {
     request: Option<Extent>
     response: Option<Extent>
     marks: u64
+    /// Length of a video, or 0.
+    seconds: f64
     notes: Vec<Place>
     redactions: u64
     /// The Markdown file, or empty.
@@ -74,11 +74,12 @@ priv fn HttpReport.brief(r: HttpReport, o: HttpOptions) -> Reply {
     if o.out.dry_run { out.flag("written", false) }
     if r.copied { out.flag("copied", true) }
     out.text("size", "${r.width}x${r.height}")
+    if r.seconds > 0.0 { out.text("length", length_text(r.seconds)) }
     if !r.text.is_empty() { out.text("text", r.text) }
     out.text("summary", r.summary)
     if r.request is .Some(e) { out.text("request", "${e.lines_shown} of ${e.lines_total} lines") }
     if r.response is .Some(e) { out.text("response", "${e.lines_shown} of ${e.lines_total} lines") }
-    if o.hr.len() + o.hs.len() + o.note.len() + o.find.mark.len() + o.find.mark_re.len() > 0 { out.number("marks", r.marks) }
+    if o.hr.len() + o.hs.len() + o.find.note.len() + o.find.mark.len() + o.find.mark_re.len() > 0 { out.number("marks", r.marks) }
     if r.notes.len() > 0 { out.table("notes", ["note", "message", "line", "text"], [["${p.note}", p.message.clone(), "${p.line}", p.text.clone()] for p in r.notes]) }
     if o.find.redact.len() + o.find.redact_re.len() > 0 { out.number("redactions", r.redactions) }
     if !r.config.is_empty() { out.text("config", r.config) }
@@ -225,7 +226,7 @@ pub fn capture_http(o: HttpOptions, exchange: Exchange, move theme: Theme, move 
         "stacked" => .Stacked,
         _ => fail usage("no layout `${o.layout}`", "Use auto, beside or stacked"),
     }
-    let notes = [Note.parse(n)? for n in o.note]
+    let notes = [Note.parse(n, true)? for n in o.find.note]
     let neat: Vec<str> = []
     let warnings: Vec<str> = []
     let sources: Vec<Source> = []
@@ -257,17 +258,8 @@ pub fn capture_http(o: HttpOptions, exchange: Exchange, move theme: Theme, move 
         sides.push((request, lines.clone() ?? ""))
     }
     if sources.len() == 0 { fail usage("no message to draw", "Add `-r <request>`, `-s <response>` or a file with both") }
-    let pins: Vec<Vec<(u64, Region)>> = [[] for _ in sources]
     let requests: Vec<bool> = [s.0 for s in sides]
-    for n in 0..notes.len() {
-        let regions = notes[n].find(sources, requests)?
-        for i in 0..sources.len() {
-            for r in regions[i] {
-                pins[i].push((n + 1, r))
-                marks[i].push(r)
-            }
-        }
-    }
+    let pins = pins_of(notes, sources, requests, mut marks)?
     let texts = [n.text.clone() for n in notes]
     texts.push(o.look.label.clone() ?? "")
     let find = o.find.clone()
@@ -302,35 +294,25 @@ pub fn capture_http(o: HttpOptions, exchange: Exchange, move theme: Theme, move 
         if shown.len() == 0 { fail bad_input("$option $spec names no line of the message", "It has lines 1 to ${source.lines.len()}") }
         let lines_shown: u64 = 0
         for s in shown {
-            let .Line(k) = s else { continue }
-            lines_shown += 1
-            let line = source.lines[k]
-            for (note, m) in pins {
-                if m.line != line.number { continue }
-                let text = in_sight(line, m.from, m.to, redactions).trim().clone()
-                if text.len() > 200 { text = "${text[0..text.floor_char_boundary(200)]}…" }
-                places.push(Place { note, message: if request { "request" } else { "response" }, line: m.line, text: move text, says: notes[note - 1].text.clone() })
-            }
+            if s is .Line(_) { lines_shown += 1 }
         }
+        places.append_move(places_of(source, shown, pins, redactions, notes, if request { "request" } else { "response" }))
         extents.push(Extent { lines_shown, lines_total: source.lines.len() })
         let head = head_of(source, request, redactions)
         parts.push(Part { source: move source, shown: move shown, marks: move marks, redactions: move redactions, pins: move pins, cut: !o.full, head: .Some(move head) })
     }
-    places.sort_by { a, b => a.note.cmp(b.note) }
-    for n in 1..notes.len() + 1 {
-        if !places.view_of().any({ p => p.note == n }) { warnings.push("note $n is outside the lines shown") }
-    }
+    settle(mut places, notes.len(), o.look.first_note, mut warnings)
     let remark = if neat.len() > 0 { "JSON indented" } else { "" }
     let summary = summary_of(parts)
     let caption = clean(o.look.label ?? "").0
-    let text = if o.text is .Some(_) { markdown(summary, caption, notes, places, parts, remark) } else { "" }
-    let shot = Shot { focus: o.find.focus, wrap: .Some(o.wrap_width), notes: [n.text.clone() for n in notes], remark: move remark, layout, ..o.look.shot(summary, move theme, move page) }
+    let text = if o.text is .Some(_) { markdown(summary, caption, notes, o.look.first_note, places, parts, remark) } else { "" }
+    let shot = Shot { focus: o.find.focus, wrap: .Some(o.wrap_width), notes: [n.text.clone() for n in notes], remark: move remark, layout, ..o.look.shot(summary, move theme, move page, o.out.is_film()) }
     let drawing = arrange(move parts, move shot, fonts)?
     if marked && drawing.marks() == 0 { warnings.push("every mark is outside the lines shown") }
     warnings.append_move(drawing.warnings.clone())
     let report = HttpReport {
-        output: o.out.target(), written: o.out.writes(), copied: o.out.to_clipboard && !o.out.dry_run, width: drawing.width, height: drawing.height,
-        theme: o.theme.clone(), summary: move summary, notes: move places, text: if o.out.dry_run { "" } else { o.text.clone() ?? "" },
+        output: o.out.target(), written: o.out.writes(), copied: o.out.to_clipboard && !o.out.dry_run, width: drawing.size().0, height: drawing.size().1,
+        theme: o.theme.clone(), seconds: if o.out.is_film() { drawing.seconds(o.out.speed) } else { 0.0 }, summary: move summary, notes: move places, text: if o.out.dry_run { "" } else { o.text.clone() ?? "" },
         request: if sides[0].0 { .Some(extents[0]) } else { .None },
         response: if sides[sides.len() - 1].0 { .None } else { .Some(extents[extents.len() - 1]) },
         marks: drawing.marks(), redactions: drawing.redactions(), warnings: move warnings, config: "",
@@ -341,8 +323,8 @@ pub fn capture_http(o: HttpOptions, exchange: Exchange, move theme: Theme, move 
 /// The text of a message. A body can hold anything, so what is not UTF-8 becomes U+FFFD.
 priv fn read_message(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { Failure } { std.text.from_utf8_lossy(read_bytes(path)?) }
 
-/// The bytes to print. They are a picture only for `-o -`.
-fn run_http(o: HttpOptions, config: str) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure } {
+/// Reads what `o` names and draws it, without writing anything.
+fn draw_http(o: HttpOptions, config: str) -> (HttpReport, Drawing, str, Fonts) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure } {
     let inputs: Vec<str> = []
     if o.file is .Some(path) { inputs.push(path.clone()) }
     if o.request is .Some(path) { inputs.push(path.clone()) }
@@ -371,10 +353,17 @@ fn run_http(o: HttpOptions, config: str) -> Vec<u8> needs { std.sys.Env, std.sys
         if is_request(text) { fail bad_input("--response holds a request", "Pass it with --request") }
         odd.push("the response does not start with a line such as `HTTP/1.1 200 OK`")
     }
-    let (theme, page, fonts) = o.look.read(o.theme, "${exchange.request ?? ""}${exchange.response ?? ""}${std.text.join(o.note, "")}")?
+    let (theme, page, fonts) = o.look.read(o.theme, "${exchange.request ?? ""}${exchange.response ?? ""}${std.text.join(o.find.note, "")}")?
     let (report, drawing, text) = capture_http(o, exchange, move theme, move page, fonts)?
     report.config = config.clone()
     report.warnings.append_move(move odd)
+    (move report, move drawing, move text, move fonts)
+}
+
+/// The bytes to print. They are a picture only for `-o -`.
+fn run_http(o: HttpOptions, config: str) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Failure } {
+    o.out.check_film(o.find.note.len())?
+    let (report, drawing, text, fonts) = draw_http(o, config)?
     if o.text is .Some(path) && !o.out.dry_run {
         std.sys.write_text(path, text) catch { _ => fail bad_input("cannot write `$path`", "Check that its folder exists and that you may write there") }
     }
@@ -382,8 +371,8 @@ fn run_http(o: HttpOptions, config: str) -> Vec<u8> needs { std.sys.Env, std.sys
     std.bytes.of_str(if o.out.json { "${std.json.encode(report)}\n" } else { report.brief(o).show(false) })
 }
 
-/// The options kept in a file that also mean something here, and whether there are any.
-fn http_args(kept: [str]) -> (Vec<str>, bool) {
+/// The options kept in a file that also mean something for the command `T`, and whether there are any.
+fn args_for<T: cli.Command>(kept: [str]) -> (Vec<str>, bool) {
     let out: Vec<str> = []
     let i: u64 = 0
     while i < kept.len() {
@@ -393,7 +382,7 @@ fn http_args(kept: [str]) -> (Vec<str>, bool) {
             one.push(kept[i].clone())
             i += 1
         }
-        if (try cli.parse<HttpOptions>(one.clone())).is_ok() { out.append_move(move one) }
+        if (try cli.parse<T>(one.clone())).is_ok() { out.append_move(move one) }
     }
     let used = out.len() > 0
     (move out, used)

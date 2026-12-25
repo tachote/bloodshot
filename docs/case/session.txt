@@ -1,0 +1,4 @@
+ops@shop:~$ grep "orders query" app.log | tail -1
+[90m10:14:03[0m [32mINFO[0m orders query: SELECT id, email, total FROM orders WHERE email = 'x' OR '1'='1' ORDER BY id
+ops@shop:~$ sqlite3 shop.db "SELECT count(*) FROM orders"
+4812

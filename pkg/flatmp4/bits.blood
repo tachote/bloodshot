@@ -1,0 +1,57 @@
+namespace flatmp4
+
+/// Writes bits, highest first.
+struct Bits { out: Vec<u8>, acc: u64, used: u64 }
+
+/// Appends the low `n` bits of `v`, at most 32. The others must be 0.
+@inline
+@overflow(wrap)
+fn Bits.put(mut w: Bits, v: u64, n: u64) {
+    w.acc = (w.acc << n) | v
+    w.used += n
+    if w.used >= 32 {
+        w.used -= 32
+        w.out.push_u32_be((w.acc >> w.used).to_u32())
+    }
+}
+
+/// An Exp-Golomb code.
+@overflow(wrap)
+fn Bits.ue(mut w: Bits, v: u64) {
+    let size = 64 - std.u64.leading_zeros(v + 1)
+    if size > 1 { w.put(0, size - 1) }
+    w.put(v + 1, size)
+}
+
+fn Bits.se(mut w: Bits, v: i64) { w.ue(if v > 0 { (v * 2 - 1).to_u64() } else { (0 - v * 2).to_u64() }) }
+
+/// Ends the unit: a 1 and zeros up to the byte.
+@overflow(wrap)
+fn Bits.end(move w: Bits) -> Vec<u8> {
+    w.put(1, 1)
+    while w.used % 8 != 0 { w.put(0, 1) }
+    while w.used > 0 {
+        w.used -= 8
+        w.out.push(((w.acc >> w.used) & 255).to_u8())
+    }
+    let Bits { out, .. } = move w
+    move out
+}
+
+/// Appends a unit to `out`, after its length and its header. No three bytes may look like the start of another.
+fn unit(mut out: Vec<u8>, header: u8, body: [u8]) {
+    let at = out.len()
+    out.push_u32_be(0)
+    out.push(header)
+    let zeros: u64 = 0
+    for b in body {
+        if zeros >= 2 && b <= 3 {
+            out.push(3)
+            zeros = 0
+        }
+        out.push(b)
+        zeros = if b == 0 { zeros + 1 } else { 0 }
+    }
+    let size = out.len() - at - 4
+    for k in 0..4u64 { out[at + k] = ((size >> (24 - k * 8)) & 255).to_u8() }
+}

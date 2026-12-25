@@ -1,0 +1,157 @@
+namespace flatmp4
+
+// A frame that needs no other predicts each block from the ones on its left and above. The other frames do the same with
+// blocks of one color that nothing before had, which cost next to nothing that way.
+
+/// Writes a block predicted from its neighbors. `kind` is where the list of such blocks starts in this kind of frame.
+@overflow(wrap)
+fn Strip.guessed_block(mut s: Strip, mut w: Bits, mx: u64, my: u64, kind: u64) {
+    let mode = s.predict(mx, my)
+    let stride = s.done_y.stride
+    let corner = my * 16 * stride + mx * 16
+    // Averages by row, and the rest of each block.
+    let means: [i32; 16] = [0; 16]
+    let rest: [[i32; 16]; 16] = [[0; 16]; 16]
+    let full = false
+    let busy = false
+    let sums = s.block.compare(s.done_y.px, corner, stride)
+    for k in 0..16u64 {
+        s.block.counts[k] = 0
+        let (x, y) = (BLOCK_X[k], BLOCK_Y[k])
+        if sums[y * 4 + x] == 0 {
+            for i in 0..16u64 { s.block.lv[k * 16 + i] = 0 }
+            continue
+        }
+        busy = true
+        let f = forward(s.block.lacked(x, y))
+        means[y * 4 + x] = f[0]
+        let n: u64 = 0
+        for i in 1..16u64 {
+            let z = ZIGZAG[i]
+            let l = s.block.luma.level(f[z], z)
+            s.block.lv[k * 16 + i] = l
+            if l != 0 { n += 1 }
+            rest[k][z] = l * s.block.luma.multiply[z]
+        }
+        s.block.counts[k] = n
+        if n > 0 { full = true }
+    }
+    let total: u64 = 0
+    if busy {
+        let t = crossed(means)
+        let back: [i32; 16] = [0; 16]
+        for i in 0..16u64 {
+            let l = s.block.luma.average((t[ZIGZAG[i]] + 1) >> 1)
+            s.block.lv[AVERAGES + i] = l
+            back[ZIGZAG[i]] = l
+            if l != 0 { total += 1 }
+        }
+        back = crossed(back)
+        for k in 0..16u64 {
+            let (x, y) = (BLOCK_X[k], BLOCK_Y[k])
+            rest[k][0] = (back[y * 4 + x] * s.block.luma.scale + 2) >> 2
+            if rest[k][0] != 0 || s.block.counts[k] > 0 { add_back(rest[k], mut s.done_y.px, corner + y * 4 * stride + x * 4, stride) }
+        }
+    }
+    let (few_u, more_u) = s.block.tint(mut s.done_u, mx, my, false)
+    let (few_v, more_v) = s.block.tint(mut s.done_v, mx, my, true)
+    let more = more_u || more_v
+    let colors: u64 = if more { 2 } else if few_u || few_v { 1 } else { 0 }
+
+    w.ue(kind + 1 + mode + colors * 4 + if full { 12 } else { 0 })
+    // The colors are predicted from their average.
+    w.ue(0)
+    s.block.tell(mut w)
+    let across = s.across * 4
+    w.levels(s.block.lv.view_of()[AVERAGES..AVERAGES + 16], total, near(s.used_y, mx * 4, my * 4, across))
+    if full {
+        for k in 0..16u64 {
+            let (x, y) = (mx * 4 + BLOCK_X[k], my * 4 + BLOCK_Y[k])
+            let n = s.block.counts[k]
+            w.levels(s.block.ac(k), n, near(s.used_y, x, y, across))
+            s.used_y[y * across + x] = n.to_u8()
+        }
+    }
+    if colors > 0 { s.write_colors(mut w, mx, my, more) }
+}
+
+/// The transform of the averages, which undoes itself.
+@inline
+@overflow(wrap)
+fn crossed(d: [i32; 16]) -> [i32; 16] {
+    let t: [i32; 16] = [0; 16]
+    for i in 0..4u64 {
+        let k = i * 4
+        let (a, b, c, e) = (d[k] + d[k + 1], d[k] - d[k + 1], d[k + 2] + d[k + 3], d[k + 2] - d[k + 3])
+        t[k] = a + c
+        t[k + 1] = a - c
+        t[k + 2] = b - e
+        t[k + 3] = b + e
+    }
+    let o: [i32; 16] = [0; 16]
+    for i in 0..4u64 {
+        let (a, b, c, e) = (t[i] + t[i + 4], t[i] - t[i + 4], t[i + 8] + t[i + 12], t[i + 8] - t[i + 12])
+        o[i] = a + c
+        o[i + 4] = a - c
+        o[i + 8] = b - e
+        o[i + 12] = b + e
+    }
+    o
+}
+
+/// Fills the block of the picture with the guess that is closest: 0 goes on from above, 1 from the left and 2 is
+/// their average. The colors always take the average.
+@overflow(wrap)
+fn Strip.predict(mut s: Strip, mx: u64, my: u64) -> u64 {
+    let stride = s.done_y.stride
+    let corner = my * 16 * stride + mx * 16
+    let sum: u64 = 0
+    let sides: u64 = 0
+    let miss: [u64; 3] = [0, 0, 0]
+    if my > 0 {
+        sides += 1
+        for c in 0..16u64 { sum += s.done_y.px[corner - stride + c].to_u64() }
+    }
+    if mx > 0 {
+        sides += 1
+        for r in 0..16u64 { sum += s.done_y.px[corner + r * stride - 1].to_u64() }
+    }
+    let mean: i32 = (if sides == 2 { (sum + 16) >> 5 } else if sides == 1 { (sum + 8) >> 4 } else { 128 }).to_i32()
+    let flat = std.simd.u8x16.splat(mean.to_u8())
+    let above = if my > 0 { std.simd.u8x16.load_slice(s.done_y.px, corner - stride) } else { flat }
+    let sums = [std.simd.i16x16.splat(0); 3]
+    for r in 0..16u64 {
+        let want = std.simd.u8x16.load_slice(s.block.want, r * 16)
+        sums[0] = sums[0] + differences(want, above)
+        if mx > 0 { sums[1] = sums[1] + differences(want, std.simd.u8x16.splat(s.done_y.px[corner + r * stride - 1])) }
+        sums[2] = sums[2] + differences(want, flat)
+    }
+    for k in 0..3u64 { miss[k] = (std.simd.i16x16.reduce_add(sums[k]).to_i32() & 0xffff).to_u64() }
+    let mode: u64 = 2
+    if mx > 0 && miss[1] < miss[2] { mode = 1 }
+    if my > 0 && miss[0] < miss[mode] { mode = 0 }
+    for r in 0..16u64 {
+        let at = corner + r * stride
+        let row = if mode == 0 { above } else if mode == 1 { std.simd.u8x16.splat(s.done_y.px[at - 1]) } else { flat }
+        row.store_slice(mut s.done_y.px, at)
+    }
+    guess_color(mut s.done_u, mx, my)
+    guess_color(mut s.done_v, mx, my)
+    mode
+}
+
+@overflow(wrap)
+fn guess_color(mut p: Plane, mx: u64, my: u64) {
+    let corner = my * 8 * p.stride + mx * 8
+    for k in 0..4u64 {
+        let (x, y) = (k % 2, k / 2)
+        let at = corner + y * 4 * p.stride + x * 4
+        let above: u64 = 0
+        let left: u64 = 0
+        if my > 0 { for c in 0..4u64 { above += p.px[corner - p.stride + x * 4 + c].to_u64() } }
+        if mx > 0 { for r in 0..4u64 { left += p.px[corner + (y * 4 + r) * p.stride - 1].to_u64() } }
+        // The corner blocks look at both sides, and the others at the one they touch.
+        let v: u64 = if mx == 0 && my == 0 { 128 } else if mx == 0 { (above + 2) >> 2 } else if my == 0 { (left + 2) >> 2 } else if x == y { (above + left + 4) >> 3 } else if x == 1 { (above + 2) >> 2 } else { (left + 2) >> 2 }
+        for r in 0..4u64 { for c in 0..4u64 { p.px[at + r * p.stride + c] = v.to_u8() } }
+    }
+}

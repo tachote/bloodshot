@@ -1,0 +1,278 @@
+namespace bloodshot
+
+const TERM_ABOUT: str = "Draw a terminal session"
+
+@derive(cli.Command)
+@cli.Command(
+    name: "bloodshot term", version: "0.1.0", about: "Draw a terminal session as a PNG, a WebP, an SVG or an MP4, in the colors it had",
+    after_help: "It runs nothing: save the session, or pipe the output and say the command. Lines that start with a prompt, such as `$ `, `user@host:~$ ` or `PS C:\\> `, are commands.\n\nExamples:\n  bloodshot term session.txt --note 'uid=0 => The command ran as root' -o term.png\n  id 2>&1 | bloodshot term - --command id -o id.png\n  script -qc 'npm audit' audit.txt; bloodshot term audit.txt -m critical -c 3 -o audit.png",
+)
+pub struct TermOptions {
+    @cli.Command(positional: true, value_name: "FILE", help: "Saved session, or - for standard input")
+    file: Option<str>
+    @cli.Command(section: "Session", value_name: "TEXT", help: "Command that printed the input, to write above it after a `$ `")
+    command: Option<str>
+    @cli.Command(section: "Session", value_name: "TEXT", help: "How the prompt starts, when it is an unusual one")
+    prompt: Option<str>
+    @cli.Command(section: "Lines and marks", short: "n", value_name: "SPEC", help: "Lines to include, such as 1,5,10-20")
+    lines: Option<str>
+    @cli.Command(section: "Lines and marks", short: "H", value_name: "SPEC", help: "Regions to mark: 15, 10-20, or 15:20-45 for columns (repeatable)")
+    highlight: Vec<str>
+    find: Find
+    @cli.Command(section: "Look", short: "T", value_name: "NAME", default: "vscode-dark", last_wins: true, help: "Color theme (see `bloodshot --list-themes`), or the .json file of a VS Code theme")
+    theme: str
+    look: Look
+    @cli.Command(section: "Look", short: "t", value_name: "TEXT", default: "Terminal", last_wins: true, help: "Title of the window")
+    title: str
+    @cli.Command(section: "Look", value_name: "N", default: "120", last_wins: true, help: "Columns per row, at least 20")
+    wrap_width: u64
+    out: Output
+}
+
+/// The same as options for code, which a session is drawn as.
+priv fn TermOptions.as_code(o: TermOptions) -> Options {
+    let look = o.look.clone()
+    look.no_line_numbers = true
+    Options {
+        file: o.file.clone(), lang: .None, lines: o.lines.clone(), first_line: 1, highlight: o.highlight.clone(), find: o.find.clone(), added: [], deleted: [],
+        theme: o.theme.clone(), look: move look, window: true, no_tab: true, title: .Some(o.title.clone()), wrap: true, wrap_width: .Some(o.wrap_width), out: o.out.clone(),
+        list_themes: false, list_languages: false, completions: .None, print_skill: false,
+    }
+}
+
+/// Reads what `o` names and draws it, without writing anything.
+fn draw_term(o: TermOptions, config: str) -> (Report, Drawing, Fonts) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure } {
+    let file = o.file ?? { fail usage("no session to draw", "Add its file, or - to read standard input: `<command> 2>&1 | bloodshot term - --command '<command>'`") }
+    o.out.check([file.clone()])?
+    // A program can print anything, so what is not UTF-8 becomes U+FFFD.
+    let text = std.text.from_utf8_lossy(read_bytes(file)?)
+    let (theme, page, fonts) = o.look.read(o.theme, "$text${o.title}${o.command ?? ""}${std.text.join(o.find.note, "")}")?
+    let (report, drawing) = capture_term(o, text, move theme, move page, fonts)?
+    report.config = config.clone()
+    (move report, move drawing, move fonts)
+}
+
+/// Everything between the flags and the file: reads nothing and writes nothing.
+pub fn capture_term(o: TermOptions, text: str, move theme: Theme, move page: Page, fonts: Fonts) -> (Report, Drawing) fails { Failure } {
+    o.look.check()?
+    if o.command is .None && text.trim().is_empty() { fail bad_input("the session is empty", "Save it with its output, or say what ran with `--command`") }
+    if (o.prompt ?? "x").trim().is_empty() { fail usage("--prompt is empty", "Write how the lines with a command start, such as `--prompt 'sql> '`") }
+    let whole = if o.command is .Some(c) { "$ $c\n$text" } else { text.clone() }
+    let full = whole.contains("\u{1B}[?1049h")
+    let (report, drawing) = compose(o.as_code(), session(whole, o.prompt ?? ""), move theme, move page, fonts)?
+    if full { report.warnings.push("the session has a program that takes the whole screen, such as an editor, and that part is not drawn as it looked") }
+    (move report, move drawing)
+}
+
+/// The bytes to print. They are a picture only for `-o -`.
+fn run_term(o: TermOptions, config: str) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Failure } {
+    o.out.check_film(o.find.note.len())?
+    let (report, drawing, fonts) = draw_term(o, config)?
+    if o.out.deliver(drawing, fonts)? is .Some(picture) { return picture.clone() }
+    std.bytes.of_str(if o.out.json { "${std.json.encode(report)}\n" } else { report.brief(o.as_code()).show(false) })
+}
+
+/// A character on the screen and the color its program gave it.
+@derive(Copy)
+priv struct Mark { code: u32, tint: u32 }
+
+/// What a terminal shows after printing `text`: its lines, with what was printed over gone.
+priv fn screen_of(text: str) -> Vec<Vec<Mark>> {
+    let rows: Vec<Vec<Mark>> = [[]]
+    let row: u64 = 0
+    let col: u64 = 0
+    let tint: u32 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let step = std.text.decode_char(text, at)
+        at += step.len
+        match step.c {
+            10 => {
+                row += 1
+                col = 0
+                if row == rows.len() { rows.push([]) }
+            }
+            13 => col = 0,
+            8 => col -= std.num.min(col, 1),
+            9 => {
+                let stop = (col / 8 + 1) * 8
+                while rows[row].len() < stop { rows[row].push(Mark { code: ' ', tint: 0 }) }
+                col = stop
+            }
+            27 => {
+                let (end, kind, numbers) = escape(text, at)
+                at = end
+                let n = std.num.min(if numbers.len() > 0 { numbers[0] } else { 0 }, 10_000)
+                let many = std.num.max(n, 1)
+                match kind {
+                    'm' => tint = recolor(tint, numbers),
+                    'A' => row -= std.num.min(row, many),
+                    'B' => row = std.num.min(row + many, rows.len() - 1),
+                    'C' => col += many,
+                    'D' => col -= std.num.min(col, many),
+                    'G' => col = many - 1,
+                    'K' => if n == 0 {
+                        if rows[row].len() > col { rows[row].truncate(col) }
+                    } else if n == 2 { rows[row].clear() } else {
+                        for i in 0..std.num.min(col + 1, rows[row].len()) { rows[row][i] = Mark { code: ' ', tint: 0 } }
+                    },
+                    'J' => if n == 0 {
+                        if rows[row].len() > col { rows[row].truncate(col) }
+                        rows.truncate(row + 1)
+                    },
+                    _ => (),
+                }
+            }
+            _ => {
+                if is_invisible(step.c) { continue }
+                while rows[row].len() < col { rows[row].push(Mark { code: ' ', tint: 0 }) }
+                let new = Mark { code: step.c, tint }
+                if col < rows[row].len() { rows[row][col] = new } else { rows[row].push(new) }
+                col += 1
+            }
+        }
+    }
+    move rows
+}
+
+/// The escape sequence whose first byte after ESC is at `at`: where it ends, the letter that says what it does, or 0,
+/// and its numbers.
+priv fn escape(text: str, at: u64) -> (u64, u8, Vec<u64>) {
+    let d: [u8] = text
+    if at >= d.len() { return (at, 0, []) }
+    let i = at + 1
+    if d[at] == ']' || d[at] == 'P' || d[at] == '_' || d[at] == '^' {
+        // A title or a link, which ends with BEL or ESC \.
+        while i < d.len() && d[i] != 7 && d[i] != 27 && d[i] != '\n' { i += 1 }
+        if i < d.len() && d[i] == 27 { return (std.num.min(i + 2, d.len()), 0, []) }
+        return (if i < d.len() && d[i] == 7 { i + 1 } else { i }, 0, [])
+    }
+    if d[at] == '(' || d[at] == ')' { return (after_char(text, i), 0, []) }
+    if d[at] != '[' { return (after_char(text, at), 0, []) }
+    let numbers: Vec<u64> = [0]
+    let private = false
+    while i < d.len() && d[i] >= 0x20 && d[i] < 0x40 {
+        let last = numbers.len() - 1
+        if d[i] >= '0' && d[i] <= '9' { numbers[last] = std.num.min(numbers[last] * 10 + (d[i] - '0').to_u64(), 100_000) } else if d[i] == ';' || d[i] == ':' { numbers.push(0) } else { private = true }
+        i += 1
+    }
+    if i >= d.len() || d[i] < 0x40 || d[i] > 0x7E { return (i, 0, []) }
+    (i + 1, if private { 0 } else { d[i] }, move numbers)
+}
+
+priv fn after_char(text: str, at: u64) -> u64 { if at < text.len() { at + std.text.decode_char(text, at).len } else { at } }
+
+/// The tint after a sequence that changes the color of the letters. Backgrounds and styles are left out.
+priv fn recolor(tint: u32, numbers: [u64]) -> u32 {
+    let out = tint
+    let i: u64 = 0
+    while i < numbers.len() {
+        let n = numbers[i]
+        i += 1
+        if n == 0 || n == 39 { out = 0 } else if n >= 30 && n <= 37 { out = TINT_NAMED | (n - 30).to_u32() } else if n >= 90 && n <= 97 { out = TINT_NAMED | (n - 82).to_u32() } else if n == 2 && out == 0 { out = TINT_NAMED | 8 } else if n == 22 && out == (TINT_NAMED | 8) { out = 0 }
+        // The rest of a color out of 256, or of red, green and blue.
+        if n != 38 && n != 48 { continue }
+        if i + 1 < numbers.len() && numbers[i] == 5 {
+            if n == 38 { out = palette(numbers[i + 1]) }
+            i += 2
+        } else if i + 3 < numbers.len() && numbers[i] == 2 {
+            if n == 38 { out = TINT_EXACT | (byte(numbers[i + 1]) << 16) | (byte(numbers[i + 2]) << 8) | byte(numbers[i + 3]) }
+            i += 4
+        } else { break }
+    }
+    out
+}
+
+priv fn byte(n: u64) -> u32 { std.num.min(n, 255).to_u32() }
+
+/// Color `n` out of 256: the 16 named ones, a cube of 6 by 6 by 6 and 24 grays.
+priv fn palette(n: u64) -> u32 {
+    let n = byte(n)
+    if n < 16 { return TINT_NAMED | n }
+    if n >= 232 {
+        let gray = 8 + (n - 232) * 10
+        return TINT_EXACT | (gray << 16) | (gray << 8) | gray
+    }
+    let out: u32 = 0
+    for side in [(n - 16) / 36, (n - 16) / 6 % 6, (n - 16) % 6] { out = (out << 8) | if side == 0 { 0 } else { 55 + side * 40 } }
+    TINT_EXACT | out
+}
+
+/// Where the command starts in a line with a prompt, or `.None`. `own` is how an unusual prompt starts.
+fn prompt_end(line: str, own: str) -> Option<u64> {
+    if !own.is_empty() && line.starts_with(own) { return .Some(own.len()) }
+    for start in ["$ ", "% ", "❯ ", "➜ ", "PS> "] { if line.starts_with(start) { return .Some(start.len()) } }
+    if line == "$" { return .Some(1) }
+    // `PS C:\Users\ana> dir` and `C:\Users\ana>dir`.
+    let d: [u8] = line
+    if line.starts_with("PS ") && line.contains("> ") { return .Some((line.find("> ") ?? 0) + 2) }
+    if d.len() > 3 && d[1] == ':' && d[2] == '\\' && ((d[0] >= 'A' && d[0] <= 'Z') || (d[0] >= 'a' && d[0] <= 'z')) && line.contains(">") { return .Some((line.find(">") ?? 0) + 1) }
+    // `ana@host:~/src$ ls` and `[ana@host src]# ls`.
+    let i: u64 = if line.starts_with("[") { 1 } else { 0 }
+    let from = i
+    let at: u64 = 0
+    while i < d.len() && (d[i] == '@' || d[i] == '-' || d[i] == '_' || d[i] == '.' || (d[i] >= '0' && d[i] <= '9') || (d[i] >= 'A' && d[i] <= 'Z') || (d[i] >= 'a' && d[i] <= 'z')) {
+        if d[i] == '@' { at = i }
+        i += 1
+    }
+    if at <= from || i == at + 1 || i >= d.len() || !(d[i] == ':' || d[i] == ' ' || d[i] == '$' || d[i] == '#') { return .None }
+    // An address in a sentence is not a prompt: the sign comes soon and has a space after it, or nothing.
+    while i < d.len() {
+        if (d[i] == '$' || d[i] == '#' || d[i] == '%') && (i + 1 == d.len() || d[i + 1] == ' ') { return .Some(std.num.min(i + 2, d.len())) }
+        if d[i] == ' ' && !line.starts_with("[") { return .None }
+        i += 1
+    }
+    .None
+}
+
+/// A session as text to draw: the commands in the colors of a shell, the rest in those it came with. A video shows each
+/// command before its output.
+pub fn session(text: str, prompt: str) -> Source {
+    let rows = screen_of(text)
+    while rows.len() > 1 && rows[rows.len() - 1].is_empty() { rows.truncate(rows.len() - 1) }
+    let lines: Vec<Line> = []
+    let step: u64 = 0
+    let started = false
+    let printing = true
+    for row in rows {
+        let shown: str = ""
+        let cells: Vec<Cell> = []
+        let plain = true
+        let typed: Option<u64> = .None
+        for m in row {
+            let at = shown.len()
+            if std.text.Char.check(m.code) is .Some(c) { shown.push_char(c) } else { continue }
+            if m.tint != 0 { plain = false }
+            cells.push(Cell { code: m.code, at, tone: .Plain, tint: m.tint })
+            if cells_of(m.code) == 2 { cells.push(Cell { code: REST, at, tone: .Plain, tint: m.tint }) }
+        }
+        if prompt_end(shown, prompt) is .Some(end) {
+            if started { step += 1 }
+            started = true
+            printing = false
+            typed = .Some(text_cells(shown[..end]))
+            if plain {
+                let spans: Vec<syntax.Span> = []
+                let command: str = shown[end..].clone()
+                let shell = codelex.Highlighter.new("shell")
+                shell.line(command, mut spans)
+                for i in 0..cells.len() {
+                    if cells[i].at < end {
+                        cells[i].tint = TINT_NAMED | 2
+                        continue
+                    }
+                    for s in spans { if cells[i].at >= end + s.start && cells[i].at < end + s.end { cells[i].tone = s.tone } }
+                }
+            }
+        } else if !printing {
+            // A command that goes on in the next line is not its output.
+            let above = lines[lines.len() - 1].text.trim_end()
+            if !above.ends_with("\\") && !shown.starts_with("> ") {
+                printing = true
+                step += 1
+            } else { typed = .Some(0) }
+        }
+        lines.push(Line { number: lines.len() + 1, text: move shown, cells: move cells, change: .None, step, typed })
+    }
+    Source { lines: move lines, language: "terminal", invisible: 0 }
+}

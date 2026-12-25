@@ -5,8 +5,8 @@ const VERSION: str = "0.1.0"
 
 @derive(cli.Command)
 @cli.Command(
-    name: "bloodshot", version: "0.1.0", about: "Draw a code snippet as a PNG, a WebP or an SVG. With no arguments, list the code in this folder",
-    after_help: "Examples:\n  bloodshot auth.py -m cursor.execute -c 4 -o code.png\n  bloodshot auth.py -H 42:18-41 -L 'Hardcoded secret' -o code.png\n  git show HEAD:main.go | bloodshot - -t main.go -n 1-40 -T dracula\n  git diff | bloodshot - --window -b ocean --copy\n\nHTTP:\n  bloodshot http -r request.http -s response.http -o http.png\n  Draws a request beside its response: see `bloodshot http --help`",
+    name: "bloodshot", version: "0.1.0", about: "Draw a code snippet as a PNG, a WebP, an SVG or an MP4. With no arguments, list the code in this folder",
+    after_help: "Examples:\n  bloodshot auth.py -m cursor.execute -c 4 -o code.png\n  bloodshot auth.py -H 42:18-41 -L 'Hardcoded secret' -o code.png\n  git show HEAD:main.go | bloodshot - -t main.go -n 1-40 -T dracula\n  git diff | bloodshot - --window -b ocean --copy\n\nVideo:\n  bloodshot auth.py -n 30-50 --note 'cursor.execute => The query runs as it came' -o code.mp4\n  Goes to the place of each note in turn, with its words under the window\n\nMore than code, each with its own --help:\n  bloodshot http capture.http -o http.png              a request beside its response\n  bloodshot term session.txt -o term.png               a terminal session\n  bloodshot page shot.png --url https://a.example/ -o page.png   a screenshot in a browser window\n  bloodshot film case.sh -o case.mp4                   all of them, one after another, in a video",
 )
 pub struct Options {
     @cli.Command(positional: true, value_name: "FILE", help: "File to render, or - for standard input")
@@ -61,6 +61,9 @@ pub struct Report {
     lines_shown: u64
     lines_total: u64
     marks: u64
+    /// Length of a video, or 0.
+    seconds: f64
+    notes: Vec<Place>
     redactions: u64
     warnings: Vec<str>
     /// The file some options came from, or empty.
@@ -68,15 +71,17 @@ pub struct Report {
 }
 
 /// What a caller needs to go on. `--json` has the rest.
-priv fn Report.brief(r: Report, o: Options) -> Reply {
+fn Report.brief(r: Report, o: Options) -> Reply {
     let out = Reply.new()
     if !r.output.is_empty() { out.text("image", r.output) }
     if o.out.dry_run { out.flag("written", false) }
     if r.copied { out.flag("copied", true) }
     out.text("size", "${r.width}x${r.height}")
+    if r.seconds > 0.0 { out.text("length", length_text(r.seconds)) }
     out.text("lines", "${r.lines_shown} of ${r.lines_total}")
     out.text("language", r.language)
-    if o.highlight.len() + o.find.mark.len() + o.find.mark_re.len() > 0 { out.number("marks", r.marks) }
+    if o.highlight.len() + o.find.note.len() + o.find.mark.len() + o.find.mark_re.len() > 0 { out.number("marks", r.marks) }
+    if r.notes.len() > 0 { out.table("notes", ["note", "line", "text"], [["${p.note}", "${p.line}", p.text.clone()] for p in r.notes]) }
     if o.find.redact.len() + o.find.redact_re.len() > 0 { out.number("redactions", r.redactions) }
     if !r.config.is_empty() { out.text("config", r.config) }
     if r.warnings.len() > 0 { out.list("warnings", r.warnings.clone()) }
@@ -94,7 +99,7 @@ fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } fails { 
     }
 }
 
-priv fn read_input(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+fn read_input(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
     let raw = read_bytes(path)?
     std.text.from_utf8(raw) catch {
         std.Malformed { .. } => fail bad_input("`$path` is not UTF-8 text", "Convert it first: `iconv -f <encoding> -t utf-8 <file> | bloodshot - -t <name>`"),
@@ -115,11 +120,15 @@ priv fn language_of(o: Options, text: str) -> str fails { Failure } {
 
 /// Everything between the flags and the file: reads nothing and writes nothing.
 pub fn capture(o: Options, text: str, move theme: Theme, move page: Page, fonts: Fonts) -> (Report, Drawing) fails { Failure } {
-    let warnings: Vec<str> = []
     if text.trim().is_empty() { fail bad_input("there is no code in the input", "Pass a file that is not empty") }
     if o.first_line == 0 { fail usage("--first-line counts from 1", "Use --first-line 1 or more") }
     o.look.check()?
-    let source = Source.read(text, language_of(o, text)?, o.first_line)
+    compose(o, Source.read(text, language_of(o, text)?, o.first_line), move theme, move page, fonts)?
+}
+
+/// The picture of a source that was read already.
+fn compose(o: Options, move source: Source, move theme: Theme, move page: Page, fonts: Fonts) -> (Report, Drawing) fails { Failure } {
+    let warnings: Vec<str> = []
     let has_lines = "The input has lines ${o.first_line} to ${o.first_line + source.lines.len() - 1}"
 
     let marks: Vec<Region> = []
@@ -130,7 +139,14 @@ pub fn capture(o: Options, text: str, move theme: Theme, move page: Page, fonts:
     }
     let title = o.title ?? file_title(o.file)
     let sources: Vec<Source> = [move source]
-    let found = o.find.search(sources, [move marks], [title.clone(), o.look.label.clone() ?? ""], CODE_OWN)?
+    let notes = [Note.parse(n, false)? for n in o.find.note]
+    let all: Vec<Vec<Region>> = [move marks]
+    let pinned = pins_of(notes, sources, [], mut all)?
+    let pins = pinned.pop() ?? []
+    let texts = [n.text.clone() for n in notes]
+    texts.push(title.clone())
+    texts.push(o.look.label.clone() ?? "")
+    let found = o.find.search(sources, move all, texts, CODE_OWN)?
     let source = sources.pop() ?? { fail broken("no source") }
     let marks = found.marks.pop() ?? []
     let redactions = found.redactions.pop() ?? []
@@ -148,20 +164,24 @@ pub fn capture(o: Options, text: str, move theme: Theme, move page: Page, fonts:
         window: o.window,
         tab: !o.no_tab,
         focus: o.find.focus,
+        notes: [n.text.clone() for n in notes],
         wrap: if o.wrap_width is .Some(w) { .Some(w) } else if o.wrap { .Some(100) } else { .None },
-        ..o.look.shot(title, move theme, move page)
+        ..o.look.shot(title, move theme, move page, o.out.is_film())
     }
     let marked = marks.len() > 0
     let language = source.language.clone()
     let lines_total = source.lines.len()
     let lines_shown: u64 = 0
     for s in shown { if s is .Line(_) { lines_shown += 1 } }
-    let drawing = arrange([Part { source: move source, shown: move shown, marks: move marks, redactions: move redactions, pins: [], cut: false, head: .None }], move shot, fonts)?
+    let places = places_of(source, shown, pins, redactions, notes, "")
+    settle(mut places, notes.len(), o.look.first_note, mut warnings)
+    let drawing = arrange([Part { source: move source, shown: move shown, marks: move marks, redactions: move redactions, pins: move pins, cut: false, head: .None }], move shot, fonts)?
     if marked && drawing.marks() == 0 { warnings.push("every mark is outside the lines shown") }
     warnings.append_move(drawing.warnings.clone())
     let report = Report {
-        output: o.out.target(), written: o.out.writes(), copied: o.out.to_clipboard && !o.out.dry_run, width: drawing.width, height: drawing.height,
+        output: o.out.target(), written: o.out.writes(), copied: o.out.to_clipboard && !o.out.dry_run, width: drawing.size().0, height: drawing.size().1,
         language: move language, theme: o.theme.clone(), lines_shown, lines_total,
+        seconds: if o.out.is_film() { drawing.seconds(o.out.speed) } else { 0.0 }, notes: move places,
         marks: drawing.marks(), redactions: drawing.redactions(), warnings: move warnings, config: "",
     }
     (move report, move drawing)
@@ -182,15 +202,27 @@ priv fn change_lines(mut source: Source, option: str, spec: str, change: Change,
     if !found { fail bad_input("$option $spec names no line of the input", has_lines) }
 }
 
-priv fn file_title(file: Option<str>) -> str {
+fn file_title(file: Option<str>) -> str {
     let path: str = (file ?? "-").clone()
     if path == "-" { return "snippet" }
     if std.path.file_name_view(path) is .Some(name) { return name.to_owned() }
     move path
 }
 
+/// Reads what `o` names and draws it, without writing anything.
+fn draw_code(o: Options, config: str) -> (Report, Drawing, Fonts) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure } {
+    // Reading standard input unasked would leave a caller waiting for ever.
+    let file = o.file ?? { fail usage("no file to draw", "Add its path, or - to read standard input: `<command> | bloodshot - -t <name>`") }
+    o.out.check([file.clone()])?
+    let text = read_input(file)?
+    let (theme, page, fonts) = o.look.read(o.theme, "$text${o.title ?? file_title(o.file)}${std.text.join(o.find.note, "")}")?
+    let (report, drawing) = capture(o, text, move theme, move page, fonts)?
+    report.config = config.clone()
+    (move report, move drawing, move fonts)
+}
+
 /// The bytes to print. They are a picture only for `-o -`.
-priv fn run(o: Options, config: str) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure } {
+priv fn run(o: Options, config: str) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Failure } {
     if o.print_skill { return std.bytes.of_str(skill()) }
     if o.completions is .Some(name) { return std.bytes.of_str(completions(name)?) }
     if o.list_themes {
@@ -203,13 +235,8 @@ priv fn run(o: Options, config: str) -> Vec<u8> needs { std.sys.Env, std.sys.Fs,
         r.list("languages", codelex.languages())
         return std.bytes.of_str(r.show(o.out.json))
     }
-    // Reading standard input unasked would leave a caller waiting for ever.
-    let file = o.file ?? { fail usage("no file to draw", "Add its path, or - to read standard input: `<command> | bloodshot - -t <name>`") }
-    o.out.check([file.clone()])?
-    let text = read_input(file)?
-    let (theme, page, fonts) = o.look.read(o.theme, "$text${o.title ?? file_title(o.file)}")?
-    let (report, drawing) = capture(o, text, move theme, move page, fonts)?
-    report.config = config.clone()
+    o.out.check_film(o.find.note.len())?
+    let (report, drawing, fonts) = draw_code(o, config)?
     if o.out.deliver(drawing, fonts)? is .Some(picture) { return picture.clone() }
     std.bytes.of_str(if o.out.json { "${std.json.encode(report)}\n" } else { report.brief(o).show(false) })
 }
@@ -224,6 +251,12 @@ priv fn completions(name: str) -> str fails { Failure } {
     let spec = cli.describe<Options>("bloodshot")
     let http = cli.sub(mut spec, cli.ROOT_CMD, "http", HTTP_ABOUT.clone())
     HttpOptions.spec(mut spec, http)
+    let term = cli.sub(mut spec, cli.ROOT_CMD, "term", TERM_ABOUT.clone())
+    TermOptions.spec(mut spec, term)
+    let web = cli.sub(mut spec, cli.ROOT_CMD, "page", PAGE_ABOUT.clone())
+    PageOptions.spec(mut spec, web)
+    let reel = cli.sub(mut spec, cli.ROOT_CMD, "film", FILM_ABOUT.clone())
+    FilmOptions.spec(mut spec, reel)
     cli.complete(spec, shell)
 }
 
@@ -237,7 +270,7 @@ priv fn refused(u: cli.Usage, page: str, command: str) -> Failure {
     usage(message, help)
 }
 
-priv fn reason(u: cli.Usage) -> str {
+fn reason(u: cli.Usage) -> str {
     let first = u.message.trim().split("\n")[0].clone()
     if first.starts_with("error: ") { first["error: ".len()..].clone() } else { move first }
 }
@@ -258,11 +291,33 @@ priv fn option_names(page: str) -> Vec<str> {
     move out
 }
 
+/// Runs one of the commands that have a name. `kept` are the user's usual options, from the file `path`.
+priv fn run_command(command: str, kept: [str], args: [str], path: str) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Failure, cli.Usage } {
+    match command {
+        "http" => {
+            let (all, used) = args_for<HttpOptions>(kept)
+            all.append_move(args.to_vec())
+            run_http(cli.parse<HttpOptions>(all)?, if used { path } else { "" })?
+        }
+        "term" => {
+            let (all, used) = args_for<TermOptions>(kept)
+            all.append_move(args.to_vec())
+            run_term(cli.parse<TermOptions>(all)?, if used { path } else { "" })?
+        }
+        "page" => {
+            let (all, used) = args_for<PageOptions>(kept)
+            all.append_move(args.to_vec())
+            run_page(cli.parse<PageOptions>(all)?, if used { path } else { "" })?
+        }
+        _ => run_film(cli.parse<FilmOptions>(args.to_vec())?, kept)?,
+    }
+}
+
 /// Runs one command line. Returns what goes to standard output, and the exit status.
-fn answer(args: Vec<str>) -> (Vec<u8>, u8) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+fn answer(args: Vec<str>) -> (Vec<u8>, u8) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
     if args.len() == 1 && args[0] == "-v" { return (std.bytes.of_str("$VERSION\n"), 0) }
     let json = args.contains("--json")
-    let http = args.len() > 0 && args[0] == "http"
+    let command: str = if args.len() > 0 && (args[0] == "http" || args[0] == "term" || args[0] == "page" || args[0] == "film") { args[0].clone() } else { "" }
     let f = try {
         if args.len() == 0 || json && args.len() == 1 { return (std.bytes.of_str(home()?.show(json)), 0) }
         let config: Option<Config> = if args.contains("--no-config") { .None } else { read_config()? }
@@ -271,20 +326,22 @@ fn answer(args: Vec<str>) -> (Vec<u8>, u8) needs { std.sys.Env, std.sys.Fs, std.
             all.append_move(args.clone())
             // Tell a mistake in the file from one in the command.
             let _ = cli.parse<Options>(kept.args) catch { u => fail usage("`${kept.path}`: ${reason(u)}", "Correct that line, or pass --no-config") }
-            if http {
-                let (usual, used) = http_args(kept.args)
-                usual.append_move(args[1..].to_vec())
-                return (run_http(cli.parse<HttpOptions>(usual)?, if used { short_path(kept.path) } else { "" })?, 0)
-            }
+            if !command.is_empty() { return (run_command(command, kept.args, args[1..], short_path(kept.path))?, 0) }
             return (run(cli.parse<Options>(all)?, short_path(kept.path))?, 0)
         }
-        if http { return (run_http(cli.parse<HttpOptions>(args[1..].to_vec())?, "")?, 0) }
+        if !command.is_empty() { return (run_command(command, [], args[1..], "")?, 0) }
         return (run(cli.parse<Options>(args)?, "")?, 0)
     } catch {
         Failure { status, message, help } => Failure { status, message, help },
         u => {
             if u.code == 0 { return (std.bytes.of_str("${u.message.trim()}\n"), 0) }
-            if http { refused(u, help_page<HttpOptions>(), "bloodshot http") } else { refused(u, help_page<Options>(), "bloodshot") }
+            refused(u, match command {
+                "http" => help_page<HttpOptions>(),
+                "term" => help_page<TermOptions>(),
+                "page" => help_page<PageOptions>(),
+                "film" => help_page<FilmOptions>(),
+                _ => help_page<Options>(),
+            }, "bloodshot $command".trim())
         }
     }
     let r = Reply.new()
@@ -294,7 +351,7 @@ fn answer(args: Vec<str>) -> (Vec<u8>, u8) needs { std.sys.Env, std.sys.Fs, std.
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    let (out, status) = answer(std.os.args())
+    let (out, status) = provide { std.tasks.PoolTasks } { answer(std.os.args()) }
     // Nobody is left to tell when standard output is closed.
     try { std.sys.Stdio.write_out(out)? } catch { _ => { return 1 } }
     status
