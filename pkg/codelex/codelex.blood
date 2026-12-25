@@ -1,7 +1,7 @@
 namespace codelex
 
 @derive(Copy, Eq)
-priv enum Engine { Builtin, Table, Toml, Ini, Yaml, Markup, Css, Markdown }
+priv enum Engine { Builtin, Table, Toml, Ini, Yaml, Markup, Css, Markdown, Http, Form }
 
 /// What a line can leave open for the next one.
 @derive(Copy, Eq)
@@ -18,6 +18,10 @@ priv enum State {
     Body { embed: Embed }
     /// A Markdown code fence.
     Fence
+    /// The headers of an HTTP message.
+    Head
+    /// Past the headers, before the body.
+    Await
 }
 
 @derive(Copy, Eq)
@@ -30,6 +34,10 @@ pub struct Highlighter {
     priv inner: syntax.Lexer
     priv state: State
     priv depth: u64
+    /// Whether this is the body of an HTTP message, which another message can follow.
+    priv message: bool
+    /// The language the headers of an HTTP message announce for its body, or empty.
+    priv body: str
 }
 
 /// The canonical name of language `name` (a name, an alias or a file extension), or `.None` when it
@@ -91,14 +99,18 @@ pub fn Highlighter.new(language: str) -> Highlighter {
         "html" | "xml" => .Markup,
         "css" => .Css,
         "markdown" => .Markdown,
+        "http" => .Http,
+        // Not a language to ask for: the body of an HTTP form.
+        "form" => .Form,
         _ => if has_rules(language) { .Table } else { .Builtin },
     }
-    Highlighter { engine, rules: rules_for(language), inner: syntax.start(language), state: .Normal, depth: 0 }
+    Highlighter { engine, rules: rules_for(language), inner: syntax.start(language), state: .Normal, depth: 0, message: false, body: "" }
 }
 
 /// Appends the spans of `line`, in order and without overlaps, to `out`. Bytes no span covers are
 /// plain text.
 pub fn Highlighter.line(mut h: Highlighter, line: str, mut out: Vec<syntax.Span>) {
+    if h.message && opens_message(line) { h = Highlighter.new("http") }
     match h.engine {
         .Builtin => syntax.lex_line(mut h.inner, line, mut out),
         .Table => h.state = table_line(h.rules, h.state, line, 0, mut out),
@@ -108,6 +120,8 @@ pub fn Highlighter.line(mut h: Highlighter, line: str, mut out: Vec<syntax.Span>
         .Markup => markup_line(mut h, line, mut out),
         .Css => css_line(mut h, line, 0, line.len(), mut out),
         .Markdown => markdown_line(mut h, line, mut out),
+        .Http => http_line(mut h, line, mut out),
+        .Form => pairs(line, 0, line.len(), '&', mut out),
     }
 }
 

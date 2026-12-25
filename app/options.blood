@@ -1,0 +1,214 @@
+namespace bloodshot
+
+// Groups of options that several commands share.
+
+/// What to point at, and what to hide.
+@derive(cli.Command)
+pub struct Find {
+    @cli.Command(section: "Lines and marks", short: "m", value_name: "TEXT", help: "Mark every occurrence of TEXT (repeatable)")
+    mark: Vec<str>
+    @cli.Command(section: "Lines and marks", value_name: "REGEX", help: "Mark every match of REGEX (repeatable)")
+    mark_re: Vec<str>
+    @cli.Command(section: "Lines and marks", short: "c", value_name: "N", help: "Show only the marked lines and N lines around them")
+    context: Option<u64>
+    @cli.Command(section: "Lines and marks", help: "Fade the lines without a mark")
+    focus: bool
+    @cli.Command(section: "Lines and marks", value_name: "TEXT", help: "Hide every occurrence of TEXT (repeatable)")
+    redact: Vec<str>
+    @cli.Command(section: "Lines and marks", value_name: "REGEX", help: "Hide every match of REGEX (repeatable)")
+    redact_re: Vec<str>
+    @cli.Command(section: "Lines and marks", value_name: "N", default: "0", last_wins: true, help: "Leave the first N characters of each hidden match in sight")
+    redact_keep: u64
+}
+
+@derive(cli.Command)
+pub struct Look {
+    @cli.Command(section: "Look", short: "b", value_name: "COLOR", last_wins: true, help: "Behind the window: a color (1e1e2e), a gradient (ff7e5f-feb47b, ocean, sunset, candy...), a .png, .jpg or .webp file, or none")
+    background: Option<str>
+    @cli.Command(section: "Look", value_name: "N", last_wins: true, help: "Space around the window (default 28, or 96 with --background)")
+    padding: Option<u64>
+    @cli.Command(section: "Look", value_name: "FONT", last_wins: true, help: "Installed font, or a .ttf, .otf or .ttc file (default: JetBrains Mono, built in)")
+    font: Option<str>
+    @cli.Command(section: "Look", negatable: true, help: "Join signs such as -> and != when the font does")
+    ligatures: bool
+    @cli.Command(section: "Look", help: "Draw regular letters where the theme asks for bold or italics")
+    no_styles: bool
+    @cli.Command(section: "Look", value_name: "N", default: "2", last_wins: true, help: "Size of the picture, 1 to 4: 2 suits high-density screens")
+    scale: u64
+    @cli.Command(section: "Look", help: "Leave out the line numbers")
+    no_line_numbers: bool
+    @cli.Command(section: "Look", help: "Leave out the drop shadow")
+    no_shadow: bool
+    @cli.Command(section: "Look", help: "Leave out the note on skipped lines and hidden regions")
+    no_footnote: bool
+    @cli.Command(section: "Look", short: "L", value_name: "TEXT", help: "Caption under the window")
+    label: Option<str>
+}
+
+@derive(cli.Command)
+pub struct Output {
+    @cli.Command(section: "Output", short: "o", value_name: "PATH", help: "PNG, WebP or SVG to write, or - for a PNG on standard output (default: output.png)")
+    output: Option<str>
+    @cli.Command(section: "Output", short: "C", long: "copy", help: "Put the PNG on the clipboard, and write a file only with -o")
+    to_clipboard: bool
+    @cli.Command(section: "Output", help: "Check everything and report, without writing anything")
+    dry_run: bool
+    @cli.Command(section: "Output", help: "Answer in JSON, with every field, instead of TOON")
+    json: bool
+    @cli.Command(section: "Output", help: "Ignore the options kept in ~/.config/bloodshot/config")
+    no_config: bool
+}
+
+/// The regions found in each source, in the order of the sources.
+pub struct Found { pub marks: Vec<Vec<Region>>, pub redactions: Vec<Vec<Region>> }
+
+priv fn count(regions: [Vec<Region>]) -> u64 {
+    let n: u64 = 0
+    for r in regions { n += r.len() }
+    n
+}
+
+/// How the command at hand spells what others spell differently, for its messages.
+pub struct Own { mark: str, lines: str, texts: str, texts_option: str }
+
+const CODE_OWN: Own = Own { mark: "`-H <line>`", lines: "`-n <from>-<to>`", texts: "the title or the caption", texts_option: "--title or --label" }
+const HTTP_OWN: Own = Own { mark: "`--hr <line>` or `--hs <line>`", lines: "`--nr <from>-<to>` and `--ns <from>-<to>`", texts: "the caption or a note", texts_option: "--label or --note" }
+
+/// Looks for what `f` asks for in all of `sources`: each thing must be in one of them. `marks` are the
+/// regions the caller already has, and `texts` what the picture says around the sources.
+pub fn Find.search(f: Find, sources: [Source], move marks: Vec<Vec<Region>>, texts: [str], own: Own) -> Found fails { Failure } {
+    let matching = "Text matches exactly, upper and lower case included, and within one line. For anything looser use"
+    for needle in f.mark {
+        let found = [find_text(needle, s, false) for s in sources]
+        if count(found) == 0 { fail bad_input("--mark `$needle` is not in the input", "$matching --mark-re \"<regex>\"") }
+        merge(mut marks, move found)
+    }
+    for pattern in f.mark_re {
+        let found = [find_pattern(pattern, s)? for s in sources]
+        if count(found) == 0 { fail bad_input("--mark-re `$pattern` matches nothing", "A pattern matches within one line, upper and lower case included") }
+        merge(mut marks, move found)
+    }
+    if f.focus && count(marks) == 0 { fail usage("--focus needs a mark to keep in sight", "Add `-m \"<text>\"` or ${own.mark}") }
+    if f.context is .Some(_) && count(marks) == 0 {
+        fail usage("--context needs a mark to stand around", "Add `-m \"<text>\"` or ${own.mark}, or choose lines with ${own.lines}")
+    }
+
+    // A redaction that finds nothing would publish the secret, so it stops the run. The messages
+    // name the flag and its position, never the value.
+    let redactions: Vec<Vec<Region>> = [[] for _ in sources]
+    for i in 0..f.redact.len() {
+        let found = [find_text(f.redact[i], s, true) for s in sources]
+        if count(found) == 0 { fail bad_input("--redact #${i + 1} is not in the input, so nothing was drawn", "$matching --redact-re \"<regex>\"") }
+        for text in texts {
+            if text.contains(f.redact[i]) { fail bad_input("--redact #${i + 1} is also in ${own.texts}", "Change ${own.texts_option}, which must not have it") }
+        }
+        merge(mut redactions, move found)
+    }
+    for i in 0..f.redact_re.len() {
+        let found = [find_pattern(f.redact_re[i], s)? for s in sources]
+        if count(found) == 0 { fail bad_input("--redact-re #${i + 1} matches nothing, so nothing was drawn", "A pattern matches within one line, upper and lower case included") }
+        merge(mut redactions, move found)
+    }
+    if f.redact_keep > 0 {
+        for k in 0..redactions.len() {
+            for i in 0..redactions[k].len() {
+                if redactions[k][i].to - redactions[k][i].from <= f.redact_keep {
+                    fail usage("--redact-keep ${f.redact_keep} would leave a whole match in sight", "Use a number smaller than the shortest match")
+                }
+                redactions[k][i].from += f.redact_keep
+            }
+        }
+    }
+    Found { marks: move marks, redactions: move redactions }
+}
+
+priv fn merge(mut all: Vec<Vec<Region>>, move more: Vec<Vec<Region>>) {
+    for i in 0..all.len() { all[i].append_move(more[i].clone()) }
+}
+
+/// Refuses numbers out of range.
+pub fn Look.check(l: Look) fails { Failure } {
+    if l.scale == 0 || l.scale > 4 { fail usage("--scale goes from 1 to 4", "2 is the usual size, for high-density screens") }
+    if (l.padding ?? 0) > 1000 { fail usage("--padding goes from 0 to 1000", "Try 64") }
+}
+
+/// A picture that looks as asked, with neither bar nor tab.
+pub fn Look.shot(l: Look, title: str, move theme: Theme, move page: Page) -> Shot {
+    Shot {
+        title: clean(title).0,
+        caption: clean(l.label ?? "").0,
+        theme: move theme,
+        page: move page,
+        padding: l.padding,
+        scale: l.scale,
+        window: false,
+        tab: false,
+        numbers: !l.no_line_numbers,
+        shadow: !l.no_shadow,
+        focus: false,
+        footnote: !l.no_footnote,
+        ligatures: l.ligatures,
+        wrap: .None,
+        notes: [],
+        remark: "",
+        layout: .Auto,
+    }
+}
+
+/// Reads the theme, the background and the fonts for a picture that says `text`.
+fn Look.read(l: Look, theme_name: str, text: str) -> (Theme, Page, Fonts) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failure } {
+    let theme = if theme_named(theme_name) is .Some(t) { move t } else { read_theme(theme_name)? }
+    if l.no_styles {
+        theme.bold = 0
+        theme.italic = 0
+    }
+    let fonts = fonts_for(l.font, "$text${l.label ?? ""}", theme.bold != 0, theme.italic != 0)?
+    let page: Page = if l.background is .Some(spec) { read_page(spec)? } else { .Theme }
+    (move theme, move page, move fonts)
+}
+
+/// The file to write: none when the picture only goes to the clipboard.
+fn Output.target(o: Output) -> str {
+    if o.output is .Some(path) { return path.clone() }
+    if o.to_clipboard { "" } else { "output.png" }
+}
+
+/// Refuses a target of an unknown kind, or one that is also an input.
+fn Output.check(o: Output, inputs: [str]) needs { std.sys.Fs } fails { Failure } {
+    let target = o.target()
+    if target.is_empty() || target == "-" { return }
+    let lower = target.ascii_lower_str()
+    if !lower.ends_with(".svg") && !lower.ends_with(".webp") && !lower.ends_with(".png") {
+        fail usage("`$target` is not a .png, a .webp or a .svg", "Pass a path that ends in one of them, such as `-o code.png`")
+    }
+    for path in inputs {
+        if same_file(path, target) { fail usage("--output would overwrite the input", "Pass another path, such as `-o code.png`") }
+    }
+}
+
+/// Whether the picture ends up in a file.
+fn Output.writes(o: Output) -> bool { !o.dry_run && !o.target().is_empty() && o.target() != "-" }
+
+/// Takes the picture where it was asked. Returns it when that is standard output.
+fn Output.deliver(o: Output, drawing: Drawing, fonts: Fonts) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failure } {
+    if o.dry_run { return .None }
+    let target = o.target()
+    let lower = target.ascii_lower_str()
+    let vector = lower.ends_with(".svg")
+    let webp = lower.ends_with(".webp")
+    let picture: Vec<u8> = if vector { std.bytes.of_str(drawing.svg(fonts)?) } else if webp { drawing.webp()? } else { drawing.png() }
+    if o.to_clipboard {
+        if vector || webp { copy_picture(drawing.png())? } else { copy_picture(picture)? }
+    }
+    if target == "-" { return .Some(move picture) }
+    if o.writes() {
+        std.sys.Fs.write_atomic(target, picture) catch {
+            _ => fail bad_input("cannot write `$target`", "Check that its folder exists and that you may write there")
+        }
+    }
+    .None
+}
+
+fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    try { std.path.resolve(a)? == std.path.resolve(b)? } catch { _ => false }
+}

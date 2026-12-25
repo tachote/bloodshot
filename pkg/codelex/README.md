@@ -1,6 +1,6 @@
 # codelex
 
-Highlights source code in 125 languages, one line at a time. Blood's own `syntax` package covers ten of
+Highlights source code in 126 languages, one line at a time. Blood's own `syntax` package covers ten of
 them; `codelex` uses it for those and adds the rest with the same types. It is pure Blood (`caps: []`).
 
 ```sh

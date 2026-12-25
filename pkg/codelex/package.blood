@@ -1,4 +1,4 @@
-/// Line-by-line highlighting for 125 languages: Blood's own `syntax` lexer where it covers the
+/// Line-by-line highlighting for 126 languages: Blood's own `syntax` lexer where it covers the
 /// language, and the table-driven and markup scanners here for the rest.
 Package {
     name: "codelex"
