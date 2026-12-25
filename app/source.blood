@@ -17,6 +17,10 @@ pub struct Line {
     pub text: str
     pub cells: Vec<Cell>
     pub change: Change
+    /// When a video shows it, counting from 0: the output of a command comes after the command.
+    pub step: u64 = 0
+    /// The first cell that a video types, when the line is a command.
+    pub typed: Option<u64> = .None
 }
 
 /// What a diff, or whoever asked for the picture, says happened to a line.
@@ -32,6 +36,8 @@ pub struct Cell {
     /// Byte offset of the character in `Line.text`.
     pub at: u64
     pub tone: syntax.Tone
+    /// The color a terminal program chose instead, as [[Theme.shade]] reads it, or 0.
+    pub tint: u32 = 0
 }
 
 pub struct Source {

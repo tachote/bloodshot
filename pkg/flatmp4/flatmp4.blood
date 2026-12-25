@@ -1,0 +1,331 @@
+/// Encodes videos of flat art, such as slides or code: pictures that hold still, and a camera that goes over them.
+///
+/// Who draws a picture knows how it moves, so it says so and nothing is searched: each block of 16 by 16 pixels is told
+/// where it was in the last picture and what it lacks. A picture equal to the last one takes some ten bytes and no work.
+///
+/// The video is H.264 Constrained Baseline in 4:2:0 and BT.709, which every browser and phone plays.
+namespace flatmp4
+
+/// Quality of a picture that stays, as an H.264 quantizer: lower is finer.
+const FINE: u64 = 17
+/// The same for what is on its way to another picture, slowly enough to be looked at or not.
+const SOFT: u64 = 26
+const ROUGH: u64 = 33
+/// The same for smooth blocks on their way.
+const GLOW: u64 = 23
+/// Longest side of a video, and most blocks of 16 by 16 pixels, that the highest common level allows.
+pub const MAX_SIDE: u64 = 4096
+const MAX_BLOCKS: u64 = 36_864
+/// Rows of blocks in a strip.
+const DEEP: u64 = 4
+
+/// Whether a video can have this size.
+pub fn fits(width: u64, height: u64) -> bool {
+    width > 0 && height > 0 && width <= MAX_SIDE && height <= MAX_SIDE && blocks(width) * blocks(height) <= MAX_BLOCKS
+}
+
+fn blocks(side: u64) -> u64 { (side + 15) / 16 }
+
+/// One component of a picture, row by row.
+pub struct Plane { pub stride: u64, pub px: Vec<u8> }
+
+/// A picture as a video keeps it, in BT.709 from 16 to 235 with half the colors each way, filled from the top.
+pub struct Frame {
+    pub width: u64
+    pub height: u64
+    /// Rows given so far.
+    priv done: u64
+    pub y: Plane
+    pub u: Plane
+    pub v: Plane
+    /// Sums of the pixels of an even row, two by two, as `0x00BB_00GG_00RR`.
+    priv pairs: Vec<u64>
+}
+
+/// An empty picture, to be filled with [[Frame.rows]]. An odd side gets one more pixel, like the last.
+pub fn Frame.new(width: u64, height: u64) -> Frame requires width > 0 && height > 0 {
+    let (w, h) = (blocks(width) * 16, blocks(height) * 16)
+    Frame {
+        width, height, done: 0,
+        y: Plane { stride: w, px: Vec.filled(w * h, 0) },
+        u: Plane { stride: w / 2, px: Vec.filled(w * h / 4, 0) },
+        v: Plane { stride: w / 2, px: Vec.filled(w * h / 4, 0) },
+        pairs: Vec.filled(w / 2, 0),
+    }
+}
+
+/// Its luma, 0, or one of its two colors, 1 and 2.
+pub fn Frame.plane(f: Frame, which: u64) -> view Plane { if which == 0 { f.y } else if which == 1 { f.u } else { f.v } }
+
+/// Adds the next rows. Pixels are sRGB, one `u32` each: `0xBBGGRR`.
+@overflow(wrap)
+pub fn Frame.rows(mut f: Frame, px: [u32]) requires px.len() % f.width == 0 && px.len() / f.width <= f.height - f.done {
+    let from: u64 = 0
+    while from < px.len() {
+        f.row(px[from..from + f.width])
+        from += f.width
+        // The last row goes on to the edge of its block.
+        if f.done == f.height {
+            while f.done % 16 != 0 { f.row(px[from - f.width..from]) }
+            f.done = f.height
+        }
+    }
+}
+
+@overflow(wrap)
+fn Frame.row(mut f: Frame, px: [u32]) {
+    let at = f.done * f.y.stride
+    let odd = f.done % 2 == 1
+    let half = f.done / 2 * f.u.stride
+    let seen: u32 = 0xffff_ffff
+    let luma: u8 = 0
+    let last = px.len() - 1
+    // Runs of one color are the rule, so the last result is kept.
+    let same: u64 = 0xffff_ffff_ffff_ffff
+    let (cb, cr) = (128u8, 128u8)
+    for x in 0..f.u.stride {
+        let a = px[std.num.min(x * 2, last)] & 0xff_ffff
+        let b = px[std.num.min(x * 2 + 1, last)] & 0xff_ffff
+        if a != seen {
+            luma = luma_of(a)
+            seen = a
+        }
+        f.y.px[at + x * 2] = luma
+        if b != seen {
+            luma = luma_of(b)
+            seen = b
+        }
+        f.y.px[at + x * 2 + 1] = luma
+        let sum = spread(a) + spread(b)
+        if !odd {
+            f.pairs[x] = sum
+            continue
+        }
+        sum += f.pairs[x]
+        if sum != same {
+            let r = (sum & 0xffff).to_i32()
+            let g = ((sum >> 16) & 0xffff).to_i32()
+            let b = (sum >> 32).to_i32()
+            cb = blue_of(r, g, b)
+            cr = red_of(r, g, b)
+            same = sum
+        }
+        f.u.px[half + x] = cb
+        f.v.px[half + x] = cr
+    }
+    f.done += 1
+}
+
+@inline
+@overflow(wrap)
+fn luma_of(p: u32) -> u8 { ((11966 * (p & 255) + 40254 * ((p >> 8) & 255) + 4064 * ((p >> 16) & 255) + (16 << 16) + 32768) >> 16).to_u8() }
+
+@inline
+@overflow(wrap)
+fn spread(p: u32) -> u64 { (p & 255).to_u64() | (((p >> 8) & 255).to_u64() << 16) | (((p >> 16) & 255).to_u64() << 32) }
+
+/// Some rows of a picture, drawn and encoded apart from the others.
+pub struct Strip {
+    /// First row of the picture that it holds.
+    pub top: u64
+    /// Pixels in a row and rows, up to whole blocks. The colors have half of both.
+    pub width: u64
+    pub height: u64
+    /// What it showed in the last picture, to be painted over.
+    pub y: Vec<u8>
+    pub u: Vec<u8>
+    pub v: Vec<u8>
+    /// Whether nothing was painted yet, so that all of it has to be.
+    pub fresh: bool
+    priv was_y: Vec<u8>
+    priv was_u: Vec<u8>
+    priv was_v: Vec<u8>
+    /// The same as a player has it, after the losses.
+    priv done_y: Plane
+    priv done_u: Plane
+    priv done_v: Plane
+    priv across: u64
+    priv down: u64
+    /// How many levels each block of 4 by 4 has, which chooses the codes of its neighbors.
+    priv used_y: Vec<u8>
+    priv used_u: Vec<u8>
+    priv used_v: Vec<u8>
+    priv vectors: Vec<Vector>
+    /// The blocks that got the rough quality.
+    priv rough: Vec<bool>
+    /// Whether a player keeps all of it as it was.
+    priv still: bool
+    priv block: Block
+    priv out: Vec<u8>
+}
+
+fn Strip.new(across: u64, first: u64, down: u64) -> Strip {
+    let n = across * down
+    Strip {
+        top: first * 16, width: across * 16, height: down * 16, fresh: true, across, down,
+        y: Vec.filled(n * 256, 0), u: Vec.filled(n * 64 + SPARE, 128), v: Vec.filled(n * 64 + SPARE, 128),
+        was_y: Vec.filled(n * 256, 0), was_u: Vec.filled(n * 64 + SPARE, 128), was_v: Vec.filled(n * 64 + SPARE, 128),
+        done_y: Plane { stride: across * 16, px: Vec.filled(n * 256, 0) },
+        done_u: Plane { stride: across * 8, px: Vec.filled(n * 64 + SPARE, 128) },
+        done_v: Plane { stride: across * 8, px: Vec.filled(n * 64 + SPARE, 128) },
+        used_y: Vec.filled(n * 16, 0), used_u: Vec.filled(n * 4, 0), used_v: Vec.filled(n * 4, 0),
+        vectors: Vec.filled(n, STAYS), rough: Vec.filled(n, false), still: false, block: Block.new(FINE), out: [],
+    }
+}
+
+/// Draws the pictures of a video, a strip at a time.
+pub trait Painter {
+    /// Paints what the strip shows in picture `at` over what it showed in the last one, or all of it if it is fresh.
+    fn paint(p: Self, at: u64, mut s: Strip)
+}
+
+/// A frame shows itself.
+impl Painter for Frame {
+    fn paint(p: Frame, _at: u64, mut s: Strip) {
+        for r in 0..std.num.min(s.height, p.y.px.len() / p.y.stride - s.top) {
+            let from = (s.top + r) * p.y.stride
+            overwrite(mut s.y, r * s.width, p.y.px.view_of()[from..from + s.width])
+        }
+        let half = s.width / 2
+        for r in 0..s.height / 2 {
+            let from = (s.top / 2 + r) * half
+            overwrite(mut s.u, r * half, p.u.px.view_of()[from..from + half])
+            overwrite(mut s.v, r * half, p.v.px.view_of()[from..from + half])
+        }
+    }
+}
+
+/// Puts `from` in `out` at `at`.
+fn overwrite(mut out: Vec<u8>, at: u64, from: [u8]) { let _ = std.slice.copy_bytes(mut out.slice_mut(at, at + from.len), from) }
+
+/// How long a picture is there to be looked at.
+@derive(Copy, Eq, Show)
+pub enum Quality {
+    /// It stays.
+    Rest
+    /// It is one of many on the way to another, which hardly differ.
+    Slow
+    /// It is gone before anyone sees more than its motion.
+    Fast
+}
+
+/// How what is in an area of a picture has moved since the last one: what is at `p` was at `p * scale` plus `dx` and `dy`.
+@derive(Copy)
+pub struct Motion { pub x0: f64, pub y0: f64, pub x1: f64, pub y1: f64, pub scale: f64, pub dx: f64, pub dy: f64 }
+
+/// A video being written.
+pub struct Encoder {
+    priv width: u64
+    priv height: u64
+    priv fps: u64
+    priv across: u64
+    priv down: u64
+    priv strips: Vec<Strip>
+    /// The last picture as a player has it.
+    priv seen: Frame
+    /// Every frame, each after its length.
+    priv data: Vec<u8>
+    priv sizes: Vec<u32>
+    /// The frames that need no other, from 1.
+    priv keys: Vec<u32>
+    /// Which part of a video it is.
+    priv part: u64
+}
+
+/// A stretch of a video on its own, to be put after another one with [[Encoder.append]].
+pub struct Stretch { priv data: Vec<u8>, priv sizes: Vec<u32>, priv keys: Vec<u32>, priv width: u64, priv height: u64, priv number: u64 }
+
+/// Ends a part, and lets go of all it took to make it.
+pub fn Encoder.cut(move e: Encoder) -> Stretch requires e.sizes.len() > 0 {
+    let Encoder { data, sizes, keys, width, height, part, .. } = move e
+    Stretch { data: move data, sizes: move sizes, keys: move keys, width, height, number: part }
+}
+
+/// What one frame has in common for all its strips.
+@derive(Copy)
+struct Turn { key: bool, quality: Quality, number: u64, keys: u64, across: u64 }
+
+/// Starts a video, or the part number `part` of one, from 0. Parts can be made at the same time and then put together with
+/// [[Encoder.append]].
+pub fn Encoder.new(width: u64, height: u64, fps: u64, part: u64) -> Encoder requires fps > 0 && fps <= 240 && fits(width, height) {
+    let (across, down) = (blocks(width), blocks(height))
+    let strips: Vec<Strip> = []
+    let row: u64 = 0
+    while row < down {
+        let n = std.num.min(DEEP, down - row)
+        strips.push(Strip.new(across, row, n))
+        row += n
+    }
+    Encoder { width, height, fps, across, down, strips: move strips, seen: Frame.new(width, height), data: Vec.with_capacity(1 << 20), sizes: [], keys: [], part }
+}
+
+/// Frames so far.
+pub fn Encoder.frames(e: Encoder) -> u64 { e.sizes.len() }
+
+/// Adds picture `at` of `p`. `motions` say how it comes from the last one, and what none of them has stays or is
+/// new. With `key` a player can start on it. The first one always has that, and the best
+/// quality.
+pub fn Encoder.show<P: Painter>(mut e: Encoder, p: P, at: u64, motions: [Motion], quality: Quality, key: bool) {
+    let key = key || e.sizes.len() == 0
+    let since = if e.keys.len() == 0 { 0 } else { e.sizes.len() + 1 - e.keys[e.keys.len() - 1].to_u64() }
+    let turn = Turn { key, quality: if e.sizes.len() == 0 { .Rest } else { quality }, number: if key { 0 } else { since % 16 }, keys: (e.part + e.keys.len()) % 2, across: e.across }
+    for i in 0..e.strips.len() {
+        p.paint(at, mut e.strips[i])
+        e.strips[i].fresh = false
+        e.strips[i].encode(e.seen, motions, turn)
+    }
+    let still = true
+    for s in e.strips { if !s.still { still = false } }
+    if still {
+        e.stay()
+        return
+    }
+    if key { e.keys.push(e.sizes.len().to_u32() + 1) }
+    let size: u64 = 0
+    for s in e.strips {
+        size += s.out.len()
+        e.data.push_bytes(s.out)
+        if s.still { continue }
+        let at = s.top * s.width
+        overwrite(mut e.seen.y.px, at, s.done_y.px)
+        overwrite(mut e.seen.u.px, at / 4, s.done_u.px.view_of()[..s.height * s.width / 4])
+        overwrite(mut e.seen.v.px, at / 4, s.done_v.px.view_of()[..s.height * s.width / 4])
+    }
+    e.sizes.push(size.to_u32())
+}
+
+/// Puts the next part after this one. A part that starts on its own needs one key picture, or any odd number of them.
+pub fn Encoder.append(mut e: Encoder, next: Stretch) requires next.width == e.width && next.height == e.height && (e.part + e.keys.len()) % 2 == next.number % 2 {
+    let before = e.sizes.len().to_u32()
+    for k in next.keys { e.keys.push(before + k) }
+    e.data.push_bytes(next.data)
+    e.sizes.append_move(next.sizes.clone())
+}
+
+/// Keeps the picture in sight for `frames` more.
+pub fn Encoder.hold(mut e: Encoder, frames: u64) requires e.sizes.len() > 0 { for _ in 0..frames { e.stay() } }
+
+fn Encoder.stay(mut e: Encoder) {
+    let since = e.sizes.len() + 1 - e.keys[e.keys.len() - 1].to_u64()
+    let w = slice(Turn { key: false, quality: .Rest, number: since % 16, keys: 0, across: e.across }, 0, FINE)
+    w.ue(e.across * e.down)
+    let at = e.data.len()
+    unit(mut e.data, 0x61, w.end())
+    e.sizes.push((e.data.len() - at).to_u32())
+}
+
+/// A color, `0xBBGGRR` in sRGB, as a video keeps it: its luma and its two colors.
+@overflow(wrap)
+pub fn tones(px: u32) -> (u8, u8, u8) {
+    let (r, g, b) = ((px & 255).to_i32() * 4, ((px >> 8) & 255).to_i32() * 4, ((px >> 16) & 255).to_i32() * 4)
+    (luma_of(px & 0xff_ffff), blue_of(r, g, b), red_of(r, g, b))
+}
+
+/// The two colors of four pixels, from their sums.
+@inline
+@overflow(wrap)
+fn blue_of(r: i32, g: i32, b: i32) -> u8 { ((28785 * b - 6596 * r - 22189 * g + (128 << 18) + (1 << 17)) >> 18).to_u8() }
+
+@inline
+@overflow(wrap)
+fn red_of(r: i32, g: i32, b: i32) -> u8 { ((28785 * r - 26145 * g - 2640 * b + (128 << 18) + (1 << 17)) >> 18).to_u8() }

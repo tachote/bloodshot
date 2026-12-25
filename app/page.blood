@@ -1,0 +1,191 @@
+namespace bloodshot
+
+const PAGE_ABOUT: str = "Draw a screenshot in a browser window"
+
+@derive(cli.Command)
+@cli.Command(
+    name: "bloodshot page", version: "0.1.0", about: "Draw a screenshot in a browser window with its address, as a PNG, a WebP, an SVG or an MP4",
+    after_help: "It opens no page: take the screenshot with your browser or its driver. An AREA is X,Y,WIDTH,HEIGHT in pixels of the screenshot, as getBoundingClientRect() gives it on a screen of density 1. Without --url, the window has a title instead of an address.\n\nExamples:\n  bloodshot page admin.png --url https://shop.example.com/admin --note '40,120,600,48 => A customer sees the list of users' -o page.png\n  bloodshot page app.png -t 'Checkout, iOS' --crop 0,0,1170,1400 -o app.png",
+)
+pub struct PageOptions {
+    @cli.Command(positional: true, value_name: "FILE", help: "Screenshot: a PNG, a JPEG or a WebP")
+    file: Option<str>
+    @cli.Command(section: "Page", short: "u", value_name: "URL", last_wins: true, help: "Address to write in the bar, as you saw it: nobody checks it")
+    url: Option<str>
+    @cli.Command(section: "Page", short: "t", value_name: "TEXT", last_wins: true, help: "Title of the window when there is no --url (default: the file name)")
+    title: Option<str>
+    @cli.Command(section: "Page", value_name: "AREA", help: "Part of the screenshot to show")
+    crop: Option<str>
+    @cli.Command(section: "Page", value_name: "N", last_wins: true, help: "Width of the screenshot in the picture (default: its own, up to 2400 at the usual scale)")
+    width: Option<u64>
+    @cli.Command(section: "Lines and marks", short: "m", value_name: "AREA", help: "Box an area (repeatable)")
+    mark: Vec<str>
+    @cli.Command(section: "Lines and marks", value_name: "'AREA => TEXT'", help: "Box an area with a number and explain it under the picture (repeatable, in the order of the story)")
+    note: Vec<str>
+    @cli.Command(section: "Lines and marks", help: "Fade all but the boxes")
+    focus: bool
+    @cli.Command(section: "Lines and marks", value_name: "AREA", help: "Black out an area (repeatable)")
+    redact: Vec<str>
+    @cli.Command(section: "Look", short: "T", value_name: "NAME", default: "vscode-dark", last_wins: true, help: "Color theme of the window (see `bloodshot --list-themes`), or the .json file of a VS Code theme")
+    theme: str
+    look: Look
+    out: Output
+}
+
+@derive(std.Json)
+pub struct PageReport {
+    /// Empty when the picture only went to the clipboard.
+    output: str
+    written: bool
+    copied: bool
+    width: u64
+    height: u64
+    theme: str
+    url: str
+    /// Pixels of the screenshot as it came.
+    screenshot: str
+    marks: u64
+    /// Length of a video, or 0.
+    seconds: f64
+    notes: Vec<PagePlace>
+    redactions: u64
+    warnings: Vec<str>
+    /// The file some options came from, or empty.
+    config: str
+}
+
+@derive(std.Json)
+pub struct PagePlace { note: u64, area: str, says: str }
+
+/// Pixels `x0..x1` by `y0..y1` of a screenshot.
+@derive(Copy, Eq, Show)
+pub struct Area { pub x0: u64, pub y0: u64, pub x1: u64, pub y1: u64 }
+
+/// Reads `X,Y,WIDTH,HEIGHT`. A fraction of a pixel counts whole, and what is off the screenshot is left out.
+pub fn parse_area(spec: str, width: u64, height: u64) -> Area fails { Failure } {
+    let help = "Write X,Y,WIDTH,HEIGHT in pixels of the screenshot, which is ${width}x$height, such as 40,120,600,48"
+    let parts = spec.split(",")
+    if parts.len() != 4 { fail usage("`$spec` is not an area", help) }
+    let n: Vec<f64> = []
+    for p in parts {
+        let v = std.num.parse_f64(p.trim()) catch { _ => fail usage("`$spec` is not an area", help) }
+        if !(v >= -1000000.0 && v <= 1000000.0) { fail usage("`$spec` is not an area", help) }
+        n.push(v)
+    }
+    if n[2] <= 0.0 || n[3] <= 0.0 { fail usage("the area `$spec` is empty", help) }
+    let x0 = std.f64.max(std.f64.floor(n[0]), 0.0).to_u64()
+    let y0 = std.f64.max(std.f64.floor(n[1]), 0.0).to_u64()
+    let x1 = std.num.min(std.f64.max(std.f64.ceil(n[0] + n[2]), 0.0).to_u64(), width)
+    let y1 = std.num.min(std.f64.max(std.f64.ceil(n[1] + n[3]), 0.0).to_u64(), height)
+    if x0 >= x1 || y0 >= y1 { fail bad_input("the area `$spec` is off the screenshot", help) }
+    Area { x0, y0, x1, y1 }
+}
+
+/// Reads a picture from its bytes. `what` names it in a message.
+fn picture_of(file: Vec<u8>, what: str) -> paint.Picture fails { Failure } {
+    let art: image.Image = image.decode(file, image.Caps.default()) catch { _ => fail bad_input("$what is not a picture that can be used", "Pass a PNG, a JPEG or a WebP of a common kind") }
+    if art.w == 0 || art.h == 0 { fail bad_input("$what is empty", "Pass a PNG, a JPEG or a WebP") }
+    paint.Picture.from_rgba(art.w.to_u64(), art.h.to_u64(), art.pixels)
+}
+
+/// Everything between the flags and the file: reads nothing and writes nothing.
+pub fn capture_page(o: PageOptions, move picture: paint.Picture, move theme: Theme, move page: Page, fonts: Fonts) -> (PageReport, Drawing) fails { Failure } {
+    o.look.check()?
+    let (w, h) = (picture.width, picture.height)
+    let crop = if o.crop is .Some(spec) { parse_area(spec, w, h)? } else { Area { x0: 0, y0: 0, x1: w, y1: h } }
+    // Black before anything else, so that no pixel of it goes on.
+    for i in 0..o.redact.len() {
+        let a = parse_area(o.redact[i], w, h)?
+        for y in a.y0..a.y1 { for x in a.x0..a.x1 { picture.pixels[y * w + x] = 0xff00_0000 } }
+    }
+    let warnings: Vec<str> = []
+    let areas: Vec<(u64, Area)> = [(0, parse_area(m, w, h)?) for m in o.mark]
+    let says: Vec<str> = []
+    let places: Vec<PagePlace> = []
+    for spec in o.note {
+        let at = spec.find(" => ") ?? { fail usage("--note `$spec` has no ` => `", "Write the area, an arrow and the explanation: `--note '40,120,600,48 => Anyone sees it'`") }
+        let text = clean(spec[at + 4..].trim()).0
+        if text.is_empty() { fail usage("--note `$spec` lacks the explanation", "Write it after the arrow: `--note '40,120,600,48 => Anyone sees it'`") }
+        areas.push((says.len() + 1, parse_area(spec[0..at], w, h)?))
+        places.push(PagePlace { note: says.len() + o.look.first_note, area: spec[0..at].trim().clone(), says: text.clone() })
+        says.push(move text)
+    }
+    if o.focus && areas.len() == 0 { fail usage("--focus needs a mark to keep in sight", "Add `-m <area>`") }
+
+    let part = if o.crop is .Some(_) { cropped(picture, crop) } else { move picture }
+    let most = MAX_WIDTH.to_u64() * o.look.drawn(o.out.is_film()) / 2
+    let width = o.width ?? std.num.min(std.num.max(part.width * o.look.drawn(o.out.is_film()) / 2, 1), most)
+    if width < 100 && o.width is .Some(_) || width > 4096 { fail usage("--width goes from 100 to 4096", "Try 1600") }
+    let height = std.num.max((part.height * width + part.width / 2) / part.width, 1)
+    if height > MAX_HEIGHT.to_u64() { fail bad_input("the image would be ${height}px tall, past the ${MAX_HEIGHT}px a browser opens", "Show part of the page with `--crop`") }
+    if width > part.width * 2 { warnings.push("the screenshot has ${part.width} pixels across and is drawn at $width, so it looks blurred") }
+    // White stands behind a clear page, as in a browser.
+    let c = paint.Canvas.new(width, height, paint.WHITE)
+    c.cover(part, width, height, c.bounds())
+    let ratio = width.to_f64() / part.width.to_f64()
+    let boxes: Vec<(u64, Box)> = []
+    for (note, a) in areas {
+        let (x0, x1) = (std.num.max(a.x0, crop.x0), std.num.min(a.x1, crop.x1))
+        let (y0, y1) = (std.num.max(a.y0, crop.y0), std.num.min(a.y1, crop.y1))
+        if x0 >= x1 || y0 >= y1 { fail bad_input("${if note > 0 { "note ${note + o.look.first_note - 1}" } else { "a mark" }} is outside of --crop", "Areas count from the corner of the whole screenshot, also with --crop") }
+        boxes.push((note, Box {
+            x0: std.f64.floor((x0 - crop.x0).to_f64() * ratio).to_i64(), x1: std.f64.ceil((x1 - crop.x0).to_f64() * ratio).to_i64(),
+            y0: std.f64.floor((y0 - crop.y0).to_f64() * ratio).to_i64(), y1: std.f64.ceil((y1 - crop.y0).to_f64() * ratio).to_i64(),
+        }))
+    }
+    let screen = Screen { width, height, pixels: c.rows().to_vec(), areas: move boxes, hidden: o.redact.len() }
+
+    let url = clean((o.url ?? "").trim()).0
+    let title = if url.is_empty() { o.title ?? file_title(o.file) } else { url.clone() }
+    let shot = Shot { window: true, numbers: false, focus: o.focus, notes: move says, address: url.clone(), ..o.look.shot(title, move theme, move page, o.out.is_film()) }
+    let drawing = arrange([Part { source: Source.read(".", "text", 1), shown: [], marks: [], redactions: [], pins: [], cut: false, head: .None, screen: .Some(move screen) }], move shot, fonts)?
+    warnings.append_move(drawing.warnings.clone())
+    let report = PageReport {
+        output: o.out.target(), written: o.out.writes(), copied: o.out.to_clipboard && !o.out.dry_run, width: drawing.size().0, height: drawing.size().1,
+        theme: o.theme.clone(), url: move url, screenshot: "${w}x$h", marks: areas.len(), seconds: if o.out.is_film() { drawing.seconds(o.out.speed) } else { 0.0 },
+        notes: move places, redactions: o.redact.len(), warnings: move warnings, config: "",
+    }
+    (move report, move drawing)
+}
+
+priv fn cropped(p: paint.Picture, a: Area) -> paint.Picture {
+    let pixels: Vec<u32> = Vec.with_capacity((a.x1 - a.x0) * (a.y1 - a.y0))
+    for y in a.y0..a.y1 { pixels.append_move(p.pixels.slice(y * p.width + a.x0, y * p.width + a.x1)) }
+    paint.Picture { width: a.x1 - a.x0, height: a.y1 - a.y0, pixels: move pixels }
+}
+
+/// Reads what `o` names and draws it, without writing anything.
+fn draw_page(o: PageOptions, config: str) -> (PageReport, Drawing, Fonts) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure } {
+    let file = o.file ?? { fail usage("no screenshot to draw", "Add its path: `bloodshot page <screenshot>.png --url <address>`") }
+    o.out.check([file.clone()])?
+    let picture = picture_of(read_bytes(file)?, "`$file`")?
+    let (theme, page, fonts) = o.look.read(o.theme, "${o.url ?? ""}${o.title ?? file}${std.text.join(o.note, "")}")?
+    let (report, drawing) = capture_page(o, move picture, move theme, move page, fonts)?
+    report.config = config.clone()
+    (move report, move drawing, move fonts)
+}
+
+priv fn PageReport.brief(r: PageReport, o: PageOptions) -> Reply {
+    let out = Reply.new()
+    if !r.output.is_empty() { out.text("image", r.output) }
+    if o.out.dry_run { out.flag("written", false) }
+    if r.copied { out.flag("copied", true) }
+    out.text("size", "${r.width}x${r.height}")
+    if r.seconds > 0.0 { out.text("length", length_text(r.seconds)) }
+    out.text("screenshot", r.screenshot)
+    if !r.url.is_empty() { out.text("url", r.url) }
+    if r.marks > 0 { out.number("marks", r.marks) }
+    if r.notes.len() > 0 { out.table("notes", ["note", "area", "says"], [["${p.note}", p.area.clone(), p.says.clone()] for p in r.notes]) }
+    if r.redactions > 0 { out.number("redactions", r.redactions) }
+    if !r.config.is_empty() { out.text("config", r.config) }
+    if r.warnings.len() > 0 { out.list("warnings", r.warnings.clone()) }
+    move out
+}
+
+/// The bytes to print. They are a picture only for `-o -`.
+fn run_page(o: PageOptions, config: str) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Failure } {
+    o.out.check_film(o.note.len())?
+    let (report, drawing, fonts) = draw_page(o, config)?
+    if o.out.deliver(drawing, fonts)? is .Some(picture) { return picture.clone() }
+    std.bytes.of_str(if o.out.json { "${std.json.encode(report)}\n" } else { report.brief(o).show(false) })
+}

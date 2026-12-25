@@ -18,7 +18,7 @@ priv fn shoot(o: Options, text: str) -> (Report, Drawing) fails { Failure } {
 }
 
 /// What a command line prints, as text.
-priv fn said(args: Vec<str>) -> (str, u8) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.Malformed } {
+priv fn said(args: Vec<str>) -> (str, u8) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.Malformed } {
     let (out, status) = answer(args)
     (std.text.from_utf8(out)?, status)
 }
@@ -124,7 +124,7 @@ test "the icons in the table exist in the embedded font, and every glyph draws" 
 }
 
 test "a run writes a PNG that decodes and answers in TOON or JSON" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test, std.tasks.PoolTasks } {
         std.sys.write_text("a.py", "x = 1\ny = 2\n")?
         let (toon, ok) = said(["a.py", "-o", "a.png", "-m", "x"])?
         let picture = image.decode(std.sys.Fs.read("a.png")?, image.Caps.default())?
@@ -137,7 +137,7 @@ test "a run writes a PNG that decodes and answers in TOON or JSON" {
 }
 
 test "every refusal goes to standard output with a way out" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test, std.tasks.PoolTasks } {
         std.sys.write_text("a.py", "x = 1\n")?
         let cases: Vec<(Vec<str>, u8, str)> = [
             (["a.py", "--nope"], 2, "--redact-keep"),
@@ -165,7 +165,7 @@ test "every refusal goes to standard output with a way out" {
 }
 
 test "no arguments show the code in this folder, or say there is none" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test, std.tasks.PoolTasks } {
         let (empty, status) = said([])?
         assert status == 0 && empty.contains("files: 0 source files in this folder\n")
         std.sys.write_text("b.go", "x")?
@@ -177,7 +177,7 @@ test "no arguments show the code in this folder, or say there is none" {
 }
 
 test "every spelling of the version answers the same" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test, std.tasks.PoolTasks } {
         for flag in ["-v", "-V", "--version"] {
             let (text, status) = said([flag.clone()])?
             assert text == "$VERSION\n" && status == 0
@@ -361,7 +361,7 @@ test "a VS Code theme, with comments, trailing commas and a base" {
 }
 
 test "options kept in a file apply, and the command line wins" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test, std.tasks.PoolTasks } {
         std.sys.write_text("a.py", "x = 1\n")?
         assert config_args("# note\n--theme nord\n\n --title a  b \n--window")? == ["--theme", "nord", "--title", "a  b", "--window"]
         assert (try config_args("theme nord")).is_err()
@@ -371,7 +371,7 @@ test "options kept in a file apply, and the command line wins" {
 }
 
 test "the picture goes to standard output, a file or the clipboard" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test, std.tasks.PoolTasks } {
         std.sys.write_text("a.py", "x = 1\n")?
         let (png, _) = answer(["a.py", "-o", "-"])
         assert png.view_of()[1..4].eq(b"PNG") && !std.sys.Fs.exists("output.png")?
@@ -385,7 +385,7 @@ test "the picture goes to standard output, a file or the clipboard" {
 }
 
 test "a WebP file holds the picture, and a page can be a picture" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test, std.tasks.PoolTasks } {
         std.sys.write_text("a.py", "x = 1\n")?
         let back = paint.Canvas.new(8, 8, paint.rgb(0x204060))
         std.sys.Fs.write_atomic("back.png", flatpng.encode(8, 8, back.rows()))?
@@ -504,7 +504,7 @@ test "an exchange painted in bands is the one painted whole" {
 }
 
 test "http reads its files, answers and refuses" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test, std.tasks.PoolTasks } {
         std.sys.write_text("q", "GET / HTTP/1.1\nHost: x\n\n")?
         std.sys.write_text("s", "HTTP/1.1 200 OK\n\nhi\n")?
         std.sys.write_text("both", CAPTURE)?
@@ -534,9 +534,9 @@ test "http reads its files, answers and refuses" {
 }
 
 test "http takes from the kept options the ones it has" {
-    let (args, used) = http_args(["--theme", "nord", "--window", "--title", "a b", "--no-shadow"])
+    let (args, used) = args_for<HttpOptions>(["--theme", "nord", "--window", "--title", "a b", "--no-shadow"])
     assert used && args == ["--theme", "nord", "--no-shadow"]
-    assert !http_args(["--window"]).1
+    assert !args_for<HttpOptions>(["--window"]).1
 }
 
 test "JSON in one long line is indented, and anything else stays as it was" {
@@ -577,7 +577,7 @@ test "routine headers fold and a tall body keeps what is marked and what holds i
 }
 
 test "a note has a place, a number and an explanation" {
-    let one = Note.parse("response: x => y => Why")?
+    let one = Note.parse("response: x => y => Why", true)?
     assert one.request == .Some(false) && one.place == "x => y" && one.text == "Why"
     let (report, d) = shoot_http(["--note", "response:\"admin\":true => Second to look at", "--note", "request:1 => The request"], CAPTURE)?
     assert report.marks == 2 && report.notes.len() == 2 && report.summary == "POST a.example/reset/QQQ → 403 Forbidden"
@@ -601,7 +601,7 @@ test "messages stack when side by side would be too wide, with their code in lin
 }
 
 test "the same evidence comes as Markdown" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test, std.tasks.PoolTasks } {
         std.sys.write_text("both", CAPTURE)?
         let (answer, status) = said(["http", "both", "--text", "h.md", "--redact", "QQQ", "-L", "A caption", "--note", "admin => It says so"])?
         let text = std.sys.Fs.read_text("h.md")?
@@ -639,4 +639,218 @@ test "headers are written Name: value, and what is not a header stays as it came
     let (report, d) = shoot_http(["--note", "response:x-role: Admin => One", "-m", "content-type"], lower)?
     assert report.marks == 2 && report.warnings.is_empty() && d.panes[0].source.lines[1].text == "Content-Type: text/plain"
     assert shoot_http(["--redact", "x-role"], lower)?.0.redactions == 2
+}
+
+test "a note also explains code" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test, std.tasks.PoolTasks } {
+        std.sys.write_text("a.py", "x = 1\ny = 2\nline:9 = 3\n")?
+        let (text, status) = said(["a.py", "--note", "y => Why", "--note", "line:1-2 => Both", "--note", "line:9 = => As text"])?
+        assert status == 0 && text.contains("notes[4]{note,line,text}:\n  \"1\",\"2\",y\n  \"2\",\"1\",x = 1\n") && text.contains("marks: 2")
+        assert said(["a.py", "--note", "nowhere => x"])?.1 == 1 && said(["a.py", "--redact", "x", "--note", "y => the x"])?.1 == 1
+    }
+}
+
+/// The scenes of a video of one picture.
+priv fn scenes_of(d: Drawing) -> Vec<Scene> { [c.scene for c in plan_film([d.clone()], 1.0).cues] }
+
+test "a video tells the notes in order and ends on the whole picture" {
+    let (report, d) = shoot_http(["--note", "Host => The first note", "--note", "admin => The second", "-L", "A caption", "-o", "a.mp4"], CAPTURE)?
+    let scenes = scenes_of(d)
+    assert scenes == [
+        Scene { note: 0, told: 0, step: 0, over: false },
+        Scene { note: 1, told: 1, step: 0, over: false },
+        // The answer comes when the second note needs it.
+        Scene { note: 0, told: 1, step: 1, over: false },
+        Scene { note: 2, told: 2, step: 1, over: false },
+        Scene { note: 0, told: 2, step: 1, over: true },
+    ]
+    assert (report.width, report.height) == (1920, 1080) && report.seconds > 8.0 && report.seconds < 24.0 && d.seconds(2.0) < report.seconds * 0.7
+    let story = d.clone()
+    story.stage(scenes[0], false)
+    // The first frame does not say how it ends.
+    assert story.marks() == 0 && story.head(story.panes[1]) is .Some(h) && h.badge.is_empty()
+    story.stage(scenes[1], false)
+    assert story.marks() == 1 && story.panes[0].rows[1].marked && !story.panes[1].rows[7].marked
+    story.stage(scenes[4], false)
+    assert story.marks() == d.marks()
+}
+
+test "the camera keeps the window in sight, and every moment ends where the next one starts" {
+    let (_, d) = shoot_http(["--note", "Host => The first note", "--note", "admin => The second", "-o", "a.mp4"], CAPTURE)?
+    let plan = plan_film([d.clone(), d.clone()], 1.0)
+    let (w, h) = d.window()
+    for i in 0..plan.cues.len() {
+        let c = plan.cues[i]
+        let end = plan.moment(i, c.lead)
+        assert end.acts.len() == 1 && end.acts[0].pose == c.pose && end.acts[0].share == 1.0 && end.acts[0].reveals.is_empty()
+        // The wall is only in sight on both sides or on none.
+        let (left, right) = (c.pose.x, 1920.0 - c.pose.x - w.to_f64() * c.pose.zoom)
+        assert std.f64.abs(left - right) < 0.01 || left < 97.0 && right < 97.0
+        assert c.pose.y > 50.0 && c.pose.y < FOOT || h.to_f64() * c.pose.zoom > FOOT - 60.0
+        for k in 1..c.lead { for a in plan.moment(i, k).acts { assert a.pose.zoom > 0.0 && a.alpha >= 0.0 && a.alpha <= 1.0 } }
+    }
+}
+
+test "a strip that says nothing changed is right" {
+    provide { std.tasks.PoolTasks } {
+        let (_, d) = shoot_term(["--note", "one => First", "-o", "a.mp4", "--scale", "1"], "$ a\none\n$ b\ntwo\n")?
+        let fonts = Fonts.only(truetype.Font.parse(jetbrains_mono.regular() catch { _ => [] }) catch { _ => fail broken("font") })
+        let plan = plan_film([d.clone()], 1.0)
+        let stage = stage_of([d.clone()], [fonts], plan)?
+        for i in 1..stage.views.len() {
+            let .Some(rows) = stage.views[i].touched else { continue }
+            for top in [0u64, 64, 128, 192, 256, 320, 384, 448] {
+                if i % 5 != 0 || rows.view_of().any({ t => t.1 > top.to_f64() - 1.0 && t.0 < top.to_f64() + 65.0 }) { continue }
+                assert stage.strip_of(stage.views[i].now, top, 64) == stage.strip_of(stage.views[i - 1].now, top, 64)
+            }
+        }
+    }
+}
+
+test "a window grows with what it holds" {
+    let (_, d) = shoot_term(["--note", "two => Last", "-o", "a.mp4", "--scale", "1"], "$ a\none\n$ b\ntwo\n")?
+    let plan = plan_film([d.clone()], 1.0)
+    let last = plan.cues.len() - 1
+    for i in 1..last + 1 { assert plan.cues[i].tall >= plan.cues[i - 1].tall }
+    assert plan.cues[0].tall < plan.cues[last].tall && plan.cues[last].tall == d.win.height().to_f64()
+}
+
+test "a video needs notes and a pace, and shows long files" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test, std.tasks.PoolTasks } {
+        std.sys.write_text("a.py", "x = 1\n")?
+        std.sys.write_text("long.py", "x = 1\n".repeat(200))?
+        let (text, status) = said(["a.py", "--note", "x => A name", "-o", "a.MP4", "-b", "none", "--scale", "1"])?
+        assert status == 0 && text.contains("size: 960x540\n") && text.contains("\nlength: ") && std.sys.Fs.read("a.MP4")?.view_of()[4..8].eq(b"ftyp")
+        assert said(["a.py", "-o", "b.mp4"])?.1 == 2 && said(["a.py", "--speed", "9"])?.1 == 2
+        assert said(["long.py", "--note", "line:150 => x", "-o", "b.mp4", "--scale", "1", "--speed", "4"])?.1 == 0
+    }
+}
+
+test "a terminal session keeps what was on the screen and its colors" {
+    let s = session("$ make\r\n\u{1B}[31mbad\u{1B}[0m ok\r\n10%\r 99%\u{1B}[K\r\nab\u{8}c\u{1B}]0;title\u{7}\n\u{1B}[38;5;196mx\u{1B}[38;2;1;2;3my\u{1B}[1;4mz\n\u{1B}[1A\u{1B}[2Kup\ta\n", "")
+    assert [l.text.clone() for l in s.lines] == ["$ make", "bad ok", " 99%", "ac", "up      a"]
+    assert s.lines[1].cells[0].tint == TINT_NAMED | 1 && s.lines[1].cells[4].tint == 0
+    let colors = session("\u{1B}[38;5;196mx\u{1B}[38;2;1;2;3my\u{1B}[48;5;1;92mz", "").lines[0].cells.clone()
+    assert colors[0].tint == TINT_EXACT | 0xff0000 && colors[1].tint == TINT_EXACT | 0x010203 && colors[2].tint == TINT_NAMED | 10
+    // Whatever a program prints, cut anywhere.
+    for odd in ["\u{1B}", "\u{1B}[", "\u{1B}[3", "\u{1B}]0;", "\u{1B}(", "\u{1B}[99999999999999999999C.", "\u{1B}[38;5m", "\u{1B}[50A\u{1B}[50Bx", "日\u{8}\u{8}\u{8}x\u{1B}日"] { let _ = session(odd, "") }
+}
+
+test "prompts are told from output" {
+    for (line, end) in [("$ id", 2u64), ("ana@host:~/src$ ls", 16), ("[ana@host src]$ ls", 16), ("root@h:/# id", 10), ("PS C:\\Users> dir", 13), ("C:\\Users>dir", 9), ("❯ ls", 4)] { assert prompt_end(line, "") == .Some(end) }
+    for line in ["", "total 4", "ana@example.com wrote", "ana@example.com", "# a comment", "$5 each", "a@b: c$ d", "C: is full"] { assert prompt_end(line, "") is .None }
+    assert prompt_end("sql> select 1", "sql> ") == .Some(5)
+    let s = session("$ a \\\n  b\nout\n$ c\nout\nout", "")
+    assert [l.step for l in s.lines] == [0, 0, 1, 2, 3, 3]
+}
+
+priv fn shoot_term(args: Vec<str>, text: str) -> (Report, Drawing) fails { cli.Usage, Failure } {
+    let o = cli.parse<TermOptions>(args)?
+    let theme = theme_named(o.theme) ?? { fail usage("no such theme", "") }
+    capture_term(o, text, move theme, .Theme, Fonts.only(truetype.Font.parse(jetbrains_mono.regular() catch { _ => [] }) catch { _ => fail broken("font") }))?
+}
+
+test "a video of a terminal shows each command before its output" {
+    let (report, d) = shoot_term(["--note", "one => First", "--note", "line:4 => Second", "--redact", "two"], "$ a\none\n$ b\ntwo\n")?
+    assert report.language == "terminal" && report.lines_total == 4 && report.redactions == 1
+    let scenes = scenes_of(d)
+    assert [s.step for s in scenes] == [0, 1, 1, 2, 3, 3, 3]
+    let story = d.clone()
+    story.stage(scenes[0], false)
+    assert story.until(story.panes[0]) == story.panes[0].rows[1].y0
+    let early = story.png()
+    // What is still to come is not in sight, not even as a box over a secret.
+    let other = shoot_term(["--note", "one => First", "--note", "line:4 => Second", "--redact", "x"], "$ a\none\n$ b\nx\n")?.1
+    other.stage(scenes[0], false)
+    assert early == other.png() && early != d.png()
+    // The second command is typed after its prompt, and its output comes later.
+    let (rows, _) = story.timings(scenes[4])
+    assert rows.len() == 3 && rows[1].x0 == (d.panes[0].x0 + d.panes[0].code_x + d.code.advance * 2).to_f64() && rows[2].from >= rows[1].from + rows[1].long
+}
+
+priv fn checkers(w: u64, h: u64) -> paint.Picture {
+    let p = paint.Picture { width: w, height: h, pixels: [] }
+    for y in 0..h { for x in 0..w { p.pixels.push(0xff00_0000 | (x * 7 % 256).to_u32() | ((y * 11 % 256).to_u32() << 8) | 0x40_0000) } }
+    move p
+}
+
+priv fn shoot_page(args: Vec<str>) -> (PageReport, Drawing) fails { cli.Usage, Failure } {
+    let o = cli.parse<PageOptions>(args)?
+    let theme = theme_named(o.theme) ?? { fail usage("no such theme", "") }
+    capture_page(o, checkers(300, 200), move theme, .Theme, Fonts.only(truetype.Font.parse(jetbrains_mono.regular() catch { _ => [] }) catch { _ => fail broken("font") }))?
+}
+
+test "a screenshot keeps its pixels, and what is hidden is gone from them" {
+    let (report, d) = shoot_page(["--url", "https://a.example/b?c", "--note", "10,20,30,40 => Here", "--redact", "100,100,50,50"])?
+    assert report.marks == 1 && report.redactions == 1 && report.screenshot == "300x200" && d.redactions() == 1
+    let whole = paint.Canvas.new(d.width, d.height, paint.WHITE)
+    d.paint(mut whole)
+    let (x0, y0) = (d.panes[0].x0, d.panes[0].rows[0].y0)
+    let at = whole.at(x0 + 200, y0 + 90)
+    assert at.r == 120 && at.g == 222 && at.b == 0x40
+    assert whole.at(x0 + 120, y0 + 120) == paint.BLACK
+    // In bands, with round corners at the foot of the window.
+    let back = image.decode(d.png(), image.Caps.default()) catch { _ => fail broken("png") }
+    for y in 0..d.height { for x in 0..d.width {
+        let p = whole.at(x.to_i64(), y.to_i64())
+        let i = (y * d.width + x) * 4
+        assert back.pixels[i] == p.r && back.pixels[i + 1] == p.g && back.pixels[i + 2] == p.b
+    } }
+    let words = d.address().words
+    assert words[0].0 == "https://" && words[1].0 == "a.…"
+}
+
+test "areas count from the corner of the whole screenshot" {
+    assert parse_area("1.5,2,10.2,5", 100, 50)? == Area { x0: 1, y0: 2, x1: 12, y1: 7 }
+    assert parse_area("-5,-5,20,20", 100, 50)? == Area { x0: 0, y0: 0, x1: 15, y1: 15 }
+    for bad in ["", "1,2,3", "1,2,0,4", "1,2,3,x", "100,0,5,5", "nan,0,1,1", "0,0,inf,1"] { assert (try parse_area(bad, 100, 50)).is_err() }
+    let d = shoot_page(["--crop", "100,100,200,100", "-m", "110,120,20,20", "--width", "400"])?.1
+    let b = d.panes[0].marks[0]
+    assert b.x0 - d.panes[0].x0 == 20 - 6 && b.x1 - d.panes[0].x0 == 60 + 6 && b.y0 - d.panes[0].rows[0].y0 == 40 - 6
+    let wrong: Vec<Vec<str>> = [["--crop", "0,0,50,50", "-m", "110,120,20,20"], ["--focus"], ["--width", "9"]]
+    for args in wrong {
+        let drawn: Option<(PageReport, Drawing)> = try shoot_page(args.clone())
+        assert drawn is .None
+    }
+}
+
+test "a list of commands reads like a shell, and runs nothing" {
+    let list = "#!/bin/sh\n# a comment\n\nbloodshot a.py --note 'x => it''s' \\\n  -o a.png\nhttp \"a b\" --note \"\\\"q\\\" => y\" # end\r\nterm c\\ d ''"
+    assert parse_list(list)? == [
+        Order { line: 4, words: ["a.py", "--note", "x => its", "-o", "a.png"] },
+        Order { line: 6, words: ["http", "a b", "--note", "\"q\" => y"] },
+        Order { line: 7, words: ["term", "c d", ""] },
+    ]
+    for bad in ["a | b", "a > b", "a; b", "a && b", "a $$B", "a \"$$B\"", "a `b`", "a 'b", "a \"b"] {
+        let refused = try { let _ = parse_list(bad)?; false } catch { Failure { status, .. } => status == 2 }
+        assert refused
+    }
+}
+
+test "a film joins pictures of every kind" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Process.Test, std.tasks.PoolTasks } {
+        std.sys.write_text("a.py", "x = 1\ny = 2\n")?
+        std.sys.write_text("both", CAPTURE)?
+        std.sys.write_text("s.txt", "$ id\nuid=0(root)\n")?
+        std.sys.Fs.write("p.png", shoot_page([])?.1.png())?
+        std.sys.write_text("case.sh", "bloodshot a.py --note 'x => One' -o a.png\nbloodshot http both --note 'admin => Two' --note 'Host => Three' --text t.md\nterm s.txt --note 'root => Four'\npage p.png --url https://a.example --note '1,1,20,20 => Five'\n")?
+        let (text, status) = said(["film", "case.sh", "-o", "case.mp4", "--scale", "1"])?
+        assert status == 0 && text.starts_with("video: case.mp4\nsize: ") && text.contains("scenes[4]{at,kind,shows,notes}:\n  0.0 s,code,a.py,\"1\"\n") && text.contains(",2-3\n") && text.contains(",\"5\"\n")
+        assert std.sys.Fs.read("case.mp4")?.view_of()[4..8].eq(b"ftyp")
+        // The pictures of the list are not written on the way.
+        assert !std.sys.Fs.exists("a.png")? && !std.sys.Fs.exists("t.md")?
+        let (json, _) = said(["film", "case.sh", "--dry-run", "--json", "--scale", "1"])?
+        assert json.contains("\"written\":false") && !std.sys.Fs.exists("output.mp4")?
+        for (list, hint) in [("a.py -m zz", "line 1 of the list"), ("\n\na.py --nope", "line 3 of the list"), ("film x", "another"), ("- -t x.py", "standard input"), ("a.py | cat", "runs nothing"), ("# none", "no commands")] {
+            std.sys.write_text("bad.sh", list)?
+            let (text, status) = said(["film", "bad.sh"])?
+            assert status > 0 && text.starts_with("error: ") && text.contains(hint)
+        }
+        assert said(["film", "case.sh", "-o", "case.png"])?.1 == 2 && said(["film"])?.1 == 2 && said(["term", "s.txt", "--dry-run"])?.1 == 0 && said(["page", "a.py"])?.1 == 1
+    }
+}
+
+test "notes can go on from another picture" {
+    let d = drawn(["-l", "python", "--first-note", "3", "--note", "x => a"], "x = 1\n")?
+    assert d.pin(1, 0, 0, 40).1 == "3" && plan_film([d.clone()], 1.0).words[0].number == 3
 }

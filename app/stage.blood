@@ -1,0 +1,622 @@
+namespace bloodshot
+
+// What a film shows at one moment: windows seen by a camera over a lit wall, and the words under them. It is drawn right
+// into the planes of the video, and at once in several strips, so that nothing is converted on the way.
+
+/// A window drawn once, large enough for the closest look at it.
+pub struct World {
+    pub frame: flatmp4.Frame
+    /// The same at half its size when the camera goes far, or none.
+    pub small: Vec<flatmp4.Frame>
+    /// By plane, the rows that are the same in the world before this one.
+    pub alike: Vec<Vec<bool>>
+}
+
+/// Where the camera puts a window: what is at `p` in it goes to `p * zoom` plus `x` and `y`.
+@derive(Copy, Eq)
+pub struct Pose { pub zoom: f64, pub x: f64, pub y: f64 }
+
+@derive(Copy, Eq)
+pub struct Zone { pub x0: f64, pub y0: f64, pub x1: f64, pub y1: f64 }
+
+/// Rows of a window that turn into what comes next at their own time.
+@derive(Copy, Eq)
+pub struct Reveal {
+    pub y0: f64
+    pub y1: f64
+    /// How much of the new one is in sight.
+    pub share: f64
+    /// The new one is only in sight on the left of this.
+    pub until: f64
+}
+
+/// A box around what a note is about, in the pixels of its window.
+@derive(Copy, Eq)
+pub struct Lit { pub zone: Zone, pub alpha: f64 }
+
+/// A window in sight.
+@derive(Eq)
+pub struct Act {
+    pub scene: u64
+    /// The worlds it goes from and to.
+    pub old: u64
+    pub new: u64
+    pub share: f64
+    pub reveals: Vec<Reveal>
+    pub pose: Pose
+    /// How many rows of the window are there: it grows with what it holds.
+    pub tall: f64
+    pub alpha: f64
+    pub boxes: Vec<Lit>
+    /// Where a command is being typed.
+    pub cursor: Option<Zone>
+}
+
+/// Words under the window, moved down by `drop` pixels.
+@derive(Copy, Eq)
+pub struct Banner { pub sprite: u64, pub alpha: f64, pub drop: f64 }
+
+@derive(Eq)
+pub struct Moment {
+    pub acts: Vec<Act>
+    pub banners: Vec<Banner>
+    /// How much of the room for words is taken from the windows, from 0 to 1.
+    pub room: f64
+}
+
+/// A picture of the film.
+pub struct View {
+    pub now: Moment
+    /// Rows that changed since the last one, or `.None` for all.
+    pub touched: Option<Vec<(f64, f64)>>
+}
+
+/// The colors of a video for one theme.
+@derive(Copy)
+pub struct Tints { pub border: [i32; 3], pub mark: [i32; 3], pub text: [i32; 3], pub dark: f64 }
+
+/// A small picture with alpha whose colors are weighted by it, whole and at half its size.
+pub struct Sprite {
+    pub x: i64
+    pub y: i64
+    pub width: u64
+    pub height: u64
+    y_px: Vec<u8>
+    alpha: Vec<u8>
+    u_px: Vec<u8>
+    v_px: Vec<u8>
+    half: Vec<u8>
+}
+
+pub struct Stage {
+    pub width: u64
+    pub height: u64
+    /// Pixels for each one of a video 1080 tall.
+    pub unit: f64
+    pub wall: flatmp4.Frame
+    pub worlds: Vec<World>
+    pub sprites: Vec<Sprite>
+    /// By scene.
+    pub tints: Vec<Tints>
+    /// Every picture of the film but those that stay.
+    pub views: Vec<View>
+}
+
+/// Where the window starts to fade into the wall to leave room for the words, and where it is gone, 1080 tall.
+const FOOT: f64 = 790.0
+const FLOOR: f64 = 872.0
+const ROUND: f64 = 15.0
+
+/// One plane of a strip: `f` pixels of the picture for each of its own.
+@derive(Copy)
+priv struct Lens { f: f64, top: f64, width: u64, height: u64, which: u64, room: f64 }
+
+@inline
+fn Lens.y(l: Lens, row: u64) -> f64 { (l.top + row.to_f64() + 0.5) * l.f }
+
+@inline
+fn Lens.x(l: Lens, column: u64) -> f64 { (column.to_f64() + 0.5) * l.f }
+
+/// The columns or rows whose middle is between `a` and `b`, up to `size`.
+@inline
+fn cells_in(a: f64, b: f64, f: f64, from: f64, size: u64) -> (u64, u64) {
+    let lo = std.f64.clamp(std.f64.ceil(a / f - 0.5 - from), 0.0, size.to_f64())
+    let hi = std.f64.clamp(std.f64.ceil(b / f - 0.5 - from), lo, size.to_f64())
+    (lo.to_u64(), hi.to_u64())
+}
+
+impl flatmp4.Painter for Stage {
+    fn paint(p: Stage, at: u64, mut s: flatmp4.Strip) {
+        let v = p.views[at]
+        let (top, height) = (s.top.to_f64(), s.height)
+        if !s.fresh && v.touched is .Some(list) {
+            if !list.view_of().any({ t => t.1 > top - 1.0 && t.0 < top + height.to_f64() + 1.0 }) { return }
+        }
+        p.plane(v.now, Lens { f: 1.0, top, width: s.width, height, which: 0, room: v.now.room }, p.wall.y, mut s.y)
+        p.plane(v.now, Lens { f: 2.0, top: top / 2.0, width: s.width / 2, height: height / 2, which: 1, room: v.now.room }, p.wall.u, mut s.u)
+        p.plane(v.now, Lens { f: 2.0, top: top / 2.0, width: s.width / 2, height: height / 2, which: 2, room: v.now.room }, p.wall.v, mut s.v)
+    }
+}
+
+/// The luma of some rows, for the tests.
+fn Stage.strip_of(p: Stage, now: Moment, top: u64, height: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(p.wall.y.stride * height, 0)
+    p.plane(now, Lens { f: 1.0, top: top.to_f64(), width: p.wall.y.stride, height, which: 0, room: now.room }, p.wall.y, mut out)
+    move out
+}
+
+priv fn Stage.plane(p: Stage, now: Moment, l: Lens, wall: flatmp4.Plane, mut px: [u8]) {
+    let from = l.top.to_u64() * wall.stride
+    let _ = std.slice.copy_bytes(mut px, wall.px.view_of()[from..from + l.width * l.height])
+    for a in now.acts {
+        if a.alpha <= 0.0 { continue }
+        p.shade(l, a, mut px)
+        p.window(l, a, mut px)
+        for b in a.boxes { p.ring(l, a, b, mut px) }
+        if a.cursor is .Some(c) { p.block(l, a, c, mut px) }
+    }
+    for b in now.banners { p.words(l, b, mut px) }
+}
+
+/// The window of an act on the picture.
+fn Stage.zone(p: Stage, a: Act) -> Zone {
+    let w = p.worlds[a.new].frame
+    Zone { x0: a.pose.x, y0: a.pose.y, x1: a.pose.x + w.width.to_f64() * a.pose.zoom, y1: a.pose.y + a.tall * a.pose.zoom }
+}
+
+/// How much lower the windows may go when there are no words.
+@inline
+fn Stage.drop(p: Stage, room: f64) -> f64 { (1.0 - room) * (1100.0 - FOOT) * p.unit }
+
+/// The row where nothing is left of a window.
+fn Stage.floor(p: Stage, room: f64) -> f64 { p.drop(room) + FLOOR * p.unit }
+
+/// How much of a window is left in a row.
+@inline
+fn Stage.foot(p: Stage, y: f64, room: f64) -> f64 {
+    let t = std.f64.clamp((y - p.drop(room) - FOOT * p.unit) / ((FLOOR - FOOT) * p.unit), 0.0, 1.0)
+    1.0 - t * t * (3.0 - 2.0 * t)
+}
+
+@inline
+fn soft(t: f64) -> f64 {
+    let t = std.f64.clamp(t, 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// How much a shadow whose edges are `spread` wide covers of the stretch from `a` to `b` at `v`.
+@inline
+fn cast(v: f64, a: f64, b: f64, spread: f64) -> f64 { soft((v - a) / spread * 0.5 + 0.5) * soft((b - v) / spread * 0.5 + 0.5) }
+
+/// The shadow of a window. The blur of a box is one curve along each side, so rows and columns are worked out apart.
+@overflow(wrap)
+priv fn Stage.shade(p: Stage, l: Lens, a: Act, mut px: [u8]) {
+    let z = p.zone(a)
+    let u = p.unit
+    let (wide, near) = (96.0 * u, 20.0 * u)
+    let (x0, x1) = cells_in(z.x0 - wide, z.x1 + wide, l.f, 0.0, l.width)
+    let (y0, y1) = cells_in(z.y0 - wide, std.f64.min(z.y1 + wide + 40.0 * u, p.floor(l.room)), l.f, l.top, l.height)
+    if x0 >= x1 || y0 >= y1 { return }
+    let dark = p.tints[a.scene].dark * a.alpha
+    let far: Vec<i16> = [parts_of(cast(l.x(c), z.x0, z.x1, wide)).to_i16() for c in x0..x1]
+    let close: Vec<i16> = [parts_of(cast(l.x(c), z.x0, z.x1, near)).to_i16() for c in x0..x1]
+    // The window hides what is under it.
+    let r = ROUND * u
+    let (in0, in1) = cells_in(z.x0 + r, z.x1 - r, l.f, 0.0, l.width)
+    let base: i16 = if l.which == 0 { 16 } else { 128 }
+    for row in y0..y1 {
+        let y = l.y(row)
+        // It goes before the window does, or it would show through what is left of it.
+        let k = dark * std.f64.max(p.foot(y, l.room) * 2.0 - 1.0, 0.0)
+        let deep = parts_of(cast(y, z.y0 + 40.0 * u, z.y1 + 40.0 * u, wide) * 0.62 * k)
+        let edge = parts_of(cast(y, z.y0 + 6.0 * u, z.y1 + 6.0 * u, near) * 0.45 * k)
+        if deep == 0 && edge == 0 { continue }
+        let hidden = a.alpha >= 1.0 && y > z.y0 + r && y < z.y1 - r && y < p.drop(l.room) + FOOT * u
+        for (lo, hi) in if hidden { [(x0, std.num.max(in0, x0)), (std.num.min(in1, x1), x1)] } else { [(x0, x1), (x1, x1)] } {
+            if lo < hi { darken(mut px, row * l.width + lo, far.view_of()[lo - x0..hi - x0], close.view_of()[lo - x0..hi - x0], deep.to_i16(), edge.to_i16(), base) }
+        }
+    }
+}
+
+/// Takes a row of pixels toward black, as much as two shadows say. All shares are parts in 256.
+@overflow(wrap)
+priv fn darken(mut px: [u8], at: u64, far: [i16], close: [i16], deep: i16, edge: i16, base: i16) {
+    let (byte, eight, half) = (std.simd.i16x16.splat(255), std.simd.i16x16.splat(8), std.simd.i16x16.splat(128))
+    let i: u64 = 0
+    while i + 16 <= far.len {
+        // Products fill 16 bits without a sign, which the masks take away after each shift.
+        let a = ((std.simd.i16x16.load_slice(far, i) * std.simd.i16x16.splat(deep) + half) >> eight) & byte
+        let b = ((std.simd.i16x16.load_slice(close, i) * std.simd.i16x16.splat(edge) + half) >> eight) & byte
+        let dark = a + b - (((a * b + half) >> eight) & byte)
+        let old = std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(px, at + i))
+        let new = ((old * (std.simd.i16x16.splat(256) - dark) + std.simd.i16x16.splat(base) * dark + half) >> eight) & byte
+        packed(new).store_slice(mut px, at + i)
+        i += 16
+    }
+    for k in i..far.len {
+        let (a, b) = ((far[k].to_i32() * deep.to_i32() + 128) >> 8, (close[k].to_i32() * edge.to_i32() + 128) >> 8)
+        px[at + k] = mix_byte(px[at + k], base.to_i32(), a + b - ((a * b + 128) >> 8))
+    }
+}
+
+/// Distance from a round box: negative inside.
+@inline
+fn away(z: Zone, r: f64, x: f64, y: f64) -> f64 {
+    let dx = std.f64.max(z.x0 + r - x, x - (z.x1 - r))
+    let dy = std.f64.max(z.y0 + r - y, y - (z.y1 - r))
+    if dx > 0.0 && dy > 0.0 { std.f64.sqrt(dx * dx + dy * dy) - r } else { std.f64.max(dx, dy) - r }
+}
+
+@inline
+@overflow(wrap)
+fn mix_byte(a: u8, b: i32, share: i32) -> u8 { ((a.to_i32() * (256 - share) + b * share + 128) >> 8).to_u8() }
+
+@inline
+fn parts_of(v: f64) -> i32 { std.f64.round(std.f64.clamp(v, 0.0, 1.0) * 256.0).to_i32() }
+
+/// The columns of the picture that a window takes.
+fn Stage.span(p: Stage, a: Act, f: f64) -> (u64, u64) {
+    let z = p.zone(a)
+    cells_in(z.x0 - f, z.x1 + f, f, 0.0, p.wall.y.stride / f.to_u64())
+}
+
+/// Whether the halves of its worlds are enough for a window.
+fn Stage.is_far(p: Stage, a: Act) -> bool { a.pose.zoom < 0.5 && p.worlds[a.new].small.len() > 0 && p.worlds[a.old].small.len() > 0 }
+
+/// What a window shows, seen from its pose.
+@overflow(wrap)
+priv fn Stage.window(p: Stage, l: Lens, a: Act, mut px: [u8]) {
+    let z = p.zone(a)
+    let u = p.unit
+    let (x0, x1) = p.span(a, l.f)
+    let (y0, y1) = cells_in(z.y0 - l.f, std.f64.min(z.y1 + l.f, p.floor(l.room)), l.f, l.top, l.height)
+    if x0 >= x1 || y0 >= y1 { return }
+    let small = p.is_far(a)
+    let size = if small { 2.0 } else { 1.0 }
+    let zoom = a.pose.zoom * size
+    let n = x1 - x0
+    let last = (p.worlds[a.new].plane(small, l.which).stride - 2).to_f64()
+    let from = Columns.new(n, (x0.to_f64() + 0.5 - a.pose.x / l.f) / zoom - 0.5, 1.0 / zoom, last + 0.98)
+    let bed: Vec<u8> = Vec.filled(from.end - from.first + 32, 0)
+    let fresh: Vec<u8> = Vec.filled(n + 16, 0)
+    let stale: Vec<u8> = Vec.filled(n + 16, 0)
+    let border = p.tints[a.scene].border[l.which]
+    let r = ROUND * u
+    let full = Zone { x0: z.x0, y0: z.y0, x1: z.x1, y1: z.y1 }
+    // How far from the sides the round corners and the border reach.
+    let reach = ((r + 2.0 * l.f) / l.f).to_u64() + 1
+    for row in y0..y1 {
+        let y = l.y(row)
+        let wy = (y - a.pose.y) / a.pose.zoom
+        let share = a.share
+        let until: u64 = n
+        for v in a.reveals {
+            if wy >= v.y0 && wy < v.y1 {
+                share = v.share
+                until = cells_in(0.0, a.pose.x + v.until * a.pose.zoom, l.f, 0.0, l.width).1
+                until = std.num.min(std.num.max(until, x0) - x0, n)
+            }
+        }
+        let k = parts_of(share)
+        let v = (l.top + row.to_f64() + 0.5 - a.pose.y / l.f) / zoom - 0.5
+        if k < 256 && p.worlds[a.new].is_alike(l.which, v * size, size) {
+            k = 256
+            until = n
+        }
+        if k > 0 || until < n { sample(p.worlds[a.new].plane(small, l.which), v, from, mut bed, mut fresh) }
+        if k < 256 || until < n {
+            sample(p.worlds[a.old].plane(small, l.which), v, from, mut bed, mut stale)
+            if k > 0 { blend_row(mut stale, 0, fresh, 0, n, k) }
+            if k < 256 || until < n {
+                if until < n { for i in 0..until { stale[i] = fresh[i] } }
+                std.mem.swap(mut fresh, mut stale)
+            }
+        }
+        let solid = parts_of(a.alpha * p.foot(y, l.room))
+        let to = row * l.width
+        let edge = y < z.y0 + r + 2.0 * l.f || y > z.y1 - r - 2.0 * l.f
+        let (lo, hi) = if n < reach * 2 { (n, n) } else { (reach, n - reach) }
+        if lo < hi && edge {
+            // Away from the corners, a row near the edge is all alike.
+            let (line, cover) = edge_of(away(full, r, l.x(x0 + lo), y) / l.f, u / l.f)
+            for i in lo..hi { fresh[i] = mix_byte(fresh[i], border, line) }
+            blend_row(mut px, to + x0 + lo, fresh, lo, hi - lo, cover * solid >> 8)
+        } else if lo < hi {
+            if solid == 256 { let _ = std.slice.copy_bytes(mut px[to + x0 + lo..to + x0 + hi], fresh.view_of()[lo..hi]) } else {
+                blend_row(mut px, to + x0 + lo, fresh, lo, hi - lo, solid)
+            }
+        }
+        for (start, stop) in [(0u64, lo), (hi, n)] {
+            for i in start..stop {
+                let (line, cover) = edge_of(away(full, r, l.x(x0 + i), y) / l.f, u / l.f)
+                let ink = mix_byte(fresh[i], border, line).to_i32()
+                px[to + x0 + i] = mix_byte(px[to + x0 + i], ink, cover * solid >> 8)
+            }
+        }
+    }
+}
+
+/// How much of the border, and how much of the window, there is at a distance from its edge.
+@inline
+fn edge_of(d: f64, pixel: f64) -> (i32, i32) {
+    let inside = std.f64.clamp(0.5 - d, 0.0, 1.0)
+    // The border is a little over a pixel wide.
+    (parts_of(inside * std.f64.clamp(d + pixel * 1.2 + 0.5, 0.0, 1.0)), parts_of(inside))
+}
+
+/// Whether what is read at height `v` of a plane was the same in the world before.
+@inline
+fn World.is_alike(w: World, which: u64, v: f64, size: f64) -> bool {
+    if w.alike.len() == 0 { return false }
+    let last = w.alike[which].len() - 1
+    let from = std.f64.clamp(v - size, 0.0, last.to_f64()).to_u64()
+    for r in from..std.num.min(from + 2 * size.to_u64() + 1, last) + 1 { if !w.alike[which][r] { return false } }
+    true
+}
+
+fn World.plane(w: World, small: bool, which: u64) -> view flatmp4.Plane {
+    if small { return w.small[0].plane(which) }
+    w.frame.plane(which)
+}
+
+/// Takes `n` pixels toward others, `share` parts in 256.
+@overflow(wrap)
+priv fn blend_row(mut px: [u8], at: u64, other: [u8], from: u64, n: u64, share: i32) {
+    let i: u64 = 0
+    // Halves of the shares, so that the sum fits.
+    let (ka, kb) = (std.simd.i16x16.splat((128 - share / 2).to_i16()), std.simd.i16x16.splat((share / 2).to_i16()))
+    while i + 16 <= n {
+        let a = std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(px, at + i))
+        let b = std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(other, from + i))
+        packed((a * ka + b * kb + std.simd.i16x16.splat(64)) >> std.simd.i16x16.splat(7)).store_slice(mut px, at + i)
+        i += 16
+    }
+    for k in i..n { px[at + k] = ((px[at + k].to_i32() * (128 - share / 2) + other[from + k].to_i32() * (share / 2) + 64) >> 7).to_u8() }
+}
+
+@inline
+@overflow(wrap)
+fn packed(v: simd<i16, 16>) -> simd<u8, 16> {
+    let a = v.to_array()
+    let o: [u8; 16] = [0; 16]
+    for i in 0..16u64 { o[i] = std.num.clamp(a[i], 0, 255).to_u8() }
+    std.simd.u8x16.from_array(o)
+}
+
+/// Which pixels of a row each pixel of the picture is read between.
+priv struct Columns {
+    first: u64
+    end: u64
+    /// By groups of eight: where to load from.
+    bases: Vec<u32>
+    /// By sixteen: which bytes to take from the first load and from the second one, with 255 for none, and how much of the
+    /// byte after each.
+    picks: Vec<u8>
+    parts: Vec<i16>
+    /// Whether a group reaches further than a load.
+    wide: bool
+}
+
+/// The columns of `n` pixels, the first one at `start` and each `step` after the last, none past `last`.
+@overflow(wrap)
+priv fn Columns.new(n: u64, start: f64, step: f64, last: f64) -> Columns {
+    let first = std.f64.clamp(start, 0.0, last).to_u64()
+    let all = (n + 15) / 16
+    let out = Columns { first, end: std.f64.clamp(start + (n - 1).to_f64() * step, 0.0, last).to_u64() + 2, bases: Vec.filled(all * 2, 0), picks: Vec.filled(all * 32, 255), parts: Vec.filled(all * 16, 0), wide: false }
+    let v = start
+    for g in 0..all * 2 {
+        let base = std.f64.clamp(v, 0.0, last).to_u64()
+        out.bases[g] = (base - first).to_u32()
+        for k in 0..8u64 {
+            // In 128ths, from the first pixel of the group.
+            let at = ((std.f64.clamp(v, 0.0, last) - base.to_f64()) * 128.0).to_u32()
+            if at >> 7 > 15 { out.wide = true }
+            out.picks[g / 2 * 32 + g % 2 * 24 + k] = (at >> 7).to_u8()
+            out.parts[g * 8 + k] = (at & 127).to_i16()
+            if g * 8 + k + 1 < n { v += step }
+        }
+    }
+    move out
+}
+
+/// A row of a plane at height `v`, read between its pixels.
+@overflow(wrap)
+priv fn sample(p: flatmp4.Plane, v: f64, from: Columns, mut bed: [u8], mut out: [u8]) {
+    let px = p.px.view_of()
+    let v = std.f64.clamp(v, 0.0, (px.len / p.stride).to_f64() - 1.02)
+    let whole = std.f64.floor(v)
+    let k = ((v - whole) * 64.0).to_i16()
+    let a = whole.to_u64() * p.stride + from.first
+    let b = a + p.stride
+    let n = from.end - from.first
+    let (ka, kb) = (std.simd.i16x16.splat(64 - k), std.simd.i16x16.splat(k))
+    let (half, six) = (std.simd.i16x16.splat(32), std.simd.i16x16.splat(6))
+    let i: u64 = 0
+    while i < n {
+        if b + i + 16 <= px.len {
+            let up = std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(px, a + i))
+            let low = std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(px, b + i))
+            packed((up * ka + low * kb + half) >> six).store_slice(mut bed, i)
+        } else { for c in i..std.num.min(i + 16, n) { bed[c] = ((px[a + c].to_i32() * (64 - k).to_i32() + px[b + c].to_i32() * k.to_i32() + 32) >> 6).to_u8() } }
+        i += 16
+    }
+    let (bases, picks, parts) = (from.bases.view_of(), from.picks.view_of(), from.parts.view_of())
+    if from.wide {
+        for g in 0..bases.len {
+            for c in 0..8u64 {
+                let at = bases[g].to_u64() + picks[g / 2 * 32 + g % 2 * 24 + c].to_u64()
+                let part = parts[g * 8 + c].to_i32()
+                out[g * 8 + c] = ((bed[at].to_i32() * (128 - part) + bed[at + 1].to_i32() * part + 64) >> 7).to_u8()
+            }
+        }
+        return
+    }
+    let (all, round, seven) = (std.simd.i16x16.splat(128), std.simd.i16x16.splat(64), std.simd.i16x16.splat(7))
+    for g in 0..bases.len / 2 {
+        let (one, two) = (bases[g * 2].to_u64(), bases[g * 2 + 1].to_u64())
+        let (pick_one, pick_two) = (std.simd.u8x16.load_slice(picks, g * 32), std.simd.u8x16.load_slice(picks, g * 32 + 16))
+        let left = std.simd.u8x16.swizzle(std.simd.u8x16.load_slice(bed, one), pick_one) | std.simd.u8x16.swizzle(std.simd.u8x16.load_slice(bed, two), pick_two)
+        let right = std.simd.u8x16.swizzle(std.simd.u8x16.load_slice(bed, one + 1), pick_one) | std.simd.u8x16.swizzle(std.simd.u8x16.load_slice(bed, two + 1), pick_two)
+        let part = std.simd.i16x16.load_slice(parts, g * 16)
+        packed((std.simd.i16x16.widen_u8(left) * (all - part) + std.simd.i16x16.widen_u8(right) * part + round) >> seven).store_slice(mut out, g * 16)
+    }
+}
+
+/// The box of a note.
+@overflow(wrap)
+priv fn Stage.ring(p: Stage, l: Lens, a: Act, b: Lit, mut px: [u8]) {
+    if b.alpha <= 0.0 { return }
+    let u = p.unit
+    let z = p.seen(a, b.zone)
+    let half = 1.9 * u
+    let r = 9.0 * u
+    let reach = half + l.f
+    let color = p.tints[a.scene].mark[l.which]
+    let (x0, x1) = cells_in(z.x0 - reach, z.x1 + reach, l.f, 0.0, l.width)
+    let (y0, y1) = cells_in(z.y0 - reach, std.f64.min(z.y1 + reach, p.floor(l.room)), l.f, l.top, l.height)
+    let (in0, in1) = cells_in(z.x0 + r + reach, z.x1 - r - reach, l.f, 0.0, l.width)
+    for row in y0..y1 {
+        let y = l.y(row)
+        let k = b.alpha * a.alpha * p.foot(y, l.room)
+        let hollow = y > z.y0 + r + reach && y < z.y1 - r - reach && in0 < in1
+        for (lo, hi) in if hollow { [(x0, in0), (in1, x1)] } else { [(x0, x1), (x1, x1)] } {
+            for c in lo..hi {
+                let d = (std.f64.abs(away(z, r, l.x(c), y)) - half) / l.f
+                if d >= 0.5 { continue }
+                let at = row * l.width + c
+                px[at] = mix_byte(px[at], color, parts_of(std.f64.min(0.5 - d, 1.0) * k))
+            }
+        }
+    }
+}
+
+/// The cursor of a terminal.
+priv fn Stage.block(p: Stage, l: Lens, a: Act, c: Zone, mut px: [u8]) {
+    let (x0, x1) = cells_in(a.pose.x + c.x0 * a.pose.zoom, a.pose.x + c.x1 * a.pose.zoom, l.f, 0.0, l.width)
+    let (y0, y1) = cells_in(a.pose.y + c.y0 * a.pose.zoom, a.pose.y + c.y1 * a.pose.zoom, l.f, l.top, l.height)
+    for row in y0..y1 { for i in x0..x1 { px[row * l.width + i] = mix_byte(px[row * l.width + i], p.tints[a.scene].text[l.which], parts_of(p.foot(l.y(row), l.room) * 0.9)) } }
+}
+
+/// A part of a window on the picture, with some air.
+fn Stage.seen(p: Stage, a: Act, z: Zone) -> Zone {
+    let air = 1.5 * p.unit
+    Zone { x0: a.pose.x + z.x0 * a.pose.zoom - air, y0: a.pose.y + z.y0 * a.pose.zoom - air, x1: a.pose.x + z.x1 * a.pose.zoom + air, y1: a.pose.y + z.y1 * a.pose.zoom + air }
+}
+
+@overflow(wrap)
+priv fn Stage.words(p: Stage, l: Lens, b: Banner, mut px: [u8]) {
+    let k = parts_of(b.alpha)
+    if k == 0 { return }
+    let s = p.sprites[b.sprite]
+    let whole = l.which == 0
+    let (sw, sh) = if whole { (s.width, s.height) } else { (s.width / 2, s.height / 2) }
+    let left = (if whole { s.x } else { s.x / 2 }).to_u64()
+    let top = (s.y.to_f64() + b.drop) / l.f
+    let n = std.num.min(sw, l.width - left)
+    let k7 = std.simd.i16x16.splat((k / 2).to_i16())
+    let (seven, low_bit, whole_part) = (std.simd.i16x16.splat(7), std.simd.i16x16.splat(1), std.simd.i16x16.splat(128))
+    let round = std.simd.i16x16.splat(64)
+    for row in 0..l.height {
+        let v = l.top + row.to_f64() - top
+        if v < 0.0 || v >= (sh - 1).to_f64() { continue }
+        let line = std.f64.floor(v)
+        let part = ((v - line) * 64.0).to_i16()
+        let (kb, ka) = (std.simd.i16x16.splat(part), std.simd.i16x16.splat(64 - part))
+        let up = line.to_u64() * sw
+        let i: u64 = 0
+        // A sprite is a whole number of loads wide.
+        while i + 16 <= n {
+            let (at, to) = (up + i, row * l.width + left + i)
+            i += 16
+            let alpha = if whole { between_rows(s.alpha, at, sw, ka, kb) } else { between_rows(s.half, at, sw, ka, kb) }
+            if (alpha == std.simd.i16x16.splat(0)).all() { continue }
+            let ink = if whole { between_rows(s.y_px, at, sw, ka, kb) } else if l.which == 1 { between_rows(s.u_px, at, sw, ka, kb) } else { between_rows(s.v_px, at, sw, ka, kb) }
+            let cover = (alpha * k7 + round) >> seven
+            let under = std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(px, to))
+            let kept = (under * (whole_part - ((cover + low_bit) >> low_bit)) + round) >> seven
+            packed(kept + ((ink * k7 + round) >> seven)).store_slice(mut px, to)
+        }
+    }
+}
+
+/// Sixteen bytes read between two rows.
+@inline
+@overflow(wrap)
+fn between_rows(px: [u8], at: u64, stride: u64, ka: simd<i16, 16>, kb: simd<i16, 16>) -> simd<i16, 16> {
+    (std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(px, at)) * ka + std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(px, at + stride)) * kb + std.simd.i16x16.splat(32)) >> std.simd.i16x16.splat(6)
+}
+
+/// A sprite from pixels with alpha, `0xAABBGGRR`.
+pub fn Sprite.new(x: i64, y: i64, width: u64, height: u64, pixels: [u32]) -> Sprite requires pixels.len() == width * height && width % 32 == 0 && height % 2 == 0 && x >= 0 && x % 2 == 0 {
+    let full = flatmp4.Frame.new(width, height)
+    let solid: Vec<u32> = [p & 0xff_ffff for p in pixels]
+    full.rows(solid)
+    let y_px: Vec<u8> = []
+    let alpha: Vec<u8> = []
+    for r in 0..height {
+        for c in 0..width {
+            let a = pixels[r * width + c] >> 24
+            alpha.push(a.to_u8())
+            y_px.push(((full.y.px[r * full.y.stride + c].to_u32() * a + 127) / 255).to_u8())
+        }
+    }
+    let u_px: Vec<u8> = []
+    let v_px: Vec<u8> = []
+    let half: Vec<u8> = []
+    for r in 0..height / 2 {
+        for c in 0..width / 2 {
+            // Clear pixels have no color to lend.
+            let (sum, red, green, blue) = (0u32, 0u32, 0u32, 0u32)
+            for i in [(r * 2) * width + c * 2, (r * 2) * width + c * 2 + 1, (r * 2 + 1) * width + c * 2, (r * 2 + 1) * width + c * 2 + 1] {
+                let p = pixels[i]
+                let a = p >> 24
+                sum += a
+                red += (p & 255) * a
+                green += ((p >> 8) & 255) * a
+                blue += ((p >> 16) & 255) * a
+            }
+            let a = (sum + 2) / 4
+            half.push(a.to_u8())
+            if sum == 0 {
+                u_px.push(0)
+                v_px.push(0)
+                continue
+            }
+            let (_, cb, cr) = flatmp4.tones((red / sum) | ((green / sum) << 8) | ((blue / sum) << 16))
+            u_px.push(((cb.to_u32() * a + 127) / 255).to_u8())
+            v_px.push(((cr.to_u32() * a + 127) / 255).to_u8())
+        }
+    }
+    Sprite { x, y, width, height, y_px: move y_px, alpha: move alpha, u_px: move u_px, v_px: move v_px, half: move half }
+}
+
+/// The rows where two moments differ.
+fn Stage.changed(p: Stage, was: Moment, now: Moment) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    let u = p.unit
+    if was.acts.len() != now.acts.len() || was.room != now.room { return [(0.0, p.height.to_f64() + 16.0)] }
+    for i in 0..now.acts.len() {
+        let (a, b) = (was.acts[i].clone(), now.acts[i].clone())
+        if a == b { continue }
+        if a.scene != b.scene || a.pose != b.pose || a.tall != b.tall || a.alpha != b.alpha || a.old != b.old || a.new != b.new || a.share != b.share || a.reveals.len() != b.reveals.len() {
+            for z in [p.zone(a), p.zone(b)] { out.push((z.y0 - 100.0 * u, z.y1 + 140.0 * u)) }
+            continue
+        }
+        for k in 0..a.reveals.len() {
+            if a.reveals[k] != b.reveals[k] { out.push((b.pose.y + b.reveals[k].y0 * b.pose.zoom - 2.0, b.pose.y + b.reveals[k].y1 * b.pose.zoom + 2.0)) }
+        }
+        if a.cursor != b.cursor {
+            for one in [a.clone(), b.clone()] { if one.cursor is .Some(c) { out.push((one.pose.y + c.y0 * one.pose.zoom - 2.0, one.pose.y + c.y1 * one.pose.zoom + 2.0)) } }
+        }
+        if a.boxes != b.boxes {
+            for one in [a.clone(), b.clone()] {
+                for lit in one.boxes {
+                    let z = p.seen(one, lit.zone)
+                    out.push((z.y0 - 6.0 * u, z.y1 + 6.0 * u))
+                }
+            }
+        }
+    }
+    if was.banners != now.banners { out.push((FLOOR * u, p.height.to_f64() + 16.0)) }
+    move out
+}

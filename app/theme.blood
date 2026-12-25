@@ -79,6 +79,21 @@ pub fn Theme.ink(t: Theme, tone: syntax.Tone) -> paint.Rgb {
     }
 }
 
+/// The 16 colors that terminal programs count on, for a dark background and for a light one.
+priv const ANSI_DARK: [u32; 16] = [0x666666, 0xf14c4c, 0x23d18b, 0xe5e510, 0x3b8eea, 0xd670d6, 0x29b8db, 0xe5e5e5, 0x8a8a8a, 0xff6b6b, 0x4ee6a3, 0xf5f543, 0x5fa8ff, 0xe58be5, 0x55d6f0, 0xffffff]
+priv const ANSI_LIGHT: [u32; 16] = [0x000000, 0xcd3131, 0x107c41, 0x795e00, 0x0451a5, 0xa626a4, 0x04728f, 0x555555, 0x666666, 0xb02020, 0x0b6b36, 0x6b5300, 0x03428a, 0x8a1f88, 0x045f78, 0x333333]
+
+/// Marks a tint as one of the 16 colors, or as a color of its own.
+pub const TINT_NAMED: u32 = 0x0100_0000
+pub const TINT_EXACT: u32 = 0x0200_0000
+
+/// The color of a cell: the one its program chose, or else that of its tone.
+pub fn Theme.shade(t: Theme, cell: Cell) -> paint.Rgb {
+    if cell.tint == 0 { return t.ink(cell.tone) }
+    let color = if cell.tint >= TINT_EXACT { cell.tint & 0xff_ffff } else if paint.luminance(t.background) > 0.4 { ANSI_LIGHT[(cell.tint & 15).to_u64()] } else { ANSI_DARK[(cell.tint & 15).to_u64()] }
+    paint.readable(paint.rgb(color), t.background)
+}
+
 pub const DEFAULT_THEME: str = "vscode-dark"
 
 /// The theme called `name`, or `.None`.

@@ -1,7 +1,7 @@
 ---
 name: bloodshot
 description: >
-  Turn source code, a diff or an HTTP request and its response into a PNG, a WebP or an SVG, with syntax highlighting, boxed lines, captions and blacked-out secrets.
+  Turn source code, a diff, an HTTP request and its response, a terminal session or a screenshot of a page into a PNG, a WebP, an SVG or a video (MP4), with syntax highlighting, boxed lines, captions and blacked-out secrets.
   Use when a report, pull request, slide or document needs a picture of code, or evidence of a bug or a vulnerability.
 ---
 
@@ -9,7 +9,7 @@ description: >
 
 # bloodshot
 
-Draw a code snippet or an HTTP exchange as a PNG, a WebP or an SVG. It needs no browser and never asks questions.
+Draw code, HTTP exchanges, terminal sessions and screenshots of pages as a PNG, a WebP, an SVG or an MP4. It needs no browser and never asks questions.
 
 If `bloodshot` is not installed, see https://github.com/tachote/bloodshot#install.
 
@@ -22,11 +22,15 @@ If `bloodshot` is not installed, see https://github.com/tachote/bloodshot#instal
 - `git show HEAD:<path> | bloodshot - -t <path> -o code.png`: draw code from standard input
 - `git diff | bloodshot - -o diff.png`: draw a diff, colored in the language of each file
 - `bloodshot http <capture> --note "<text> => <what it shows>" -o http.png --text http.md`: draw an HTTP request and its response with numbered explanations, and write the same as Markdown
+- `bloodshot <file> --note "<text> => <what it shows>" -o code.mp4`: write a video that tells the notes one by one; every command does with .mp4
+- `bloodshot term <session> --note "<text> => <what it shows>" -o term.png`: draw a saved terminal session in its colors; `<command> 2>&1 | bloodshot term - --command '<command>'` draws one output
+- `bloodshot page <screenshot>.png --url <address> --note "<x>,<y>,<width>,<height> => <what it shows>" -o page.png`: set a screenshot in a browser window and explain an area of it
+- `bloodshot film <list> -o case.mp4`: join several pictures in one video; the list has the bloodshot command of each, one per line
 - `bloodshot <file> -b ocean --window --copy`: put a picture with a colorful background on the clipboard
 - `bloodshot <file> -o code.webp`: write a lossless WebP, about a third of the size of the PNG
 - `bloodshot <file> -o code.svg`: write an SVG, sharp at any size
 
-Run `bloodshot` alone to list the code in the current folder, and `bloodshot --help` or `bloodshot http --help` for every option.
+Run `bloodshot` alone to list the code in the current folder, and `bloodshot --help`, or `--help` after `http`, `term`, `page` or `film`, for every option.
 
 ## What it answers
 
@@ -49,4 +53,7 @@ marks: 2
 - Show 10 to 40 lines. Use `-c` or `-n` instead of a whole file.
 - Hide secrets with `--redact` and look at the picture before you share it.
 - For HTTP evidence, tell the story with one `--note` per step, in order: what is sent, what comes back and why it matters. `request:<text>` and `response:<text>` choose the side, and `response:8` a line.
+- Make a video only when the order matters. It is the same command with `-o <name>.mp4`: one short note per step, three to six of them. The camera goes to what each note is about, commands are typed, and answers come when a note needs them.
+- To tell a whole case, write a file with one bloodshot command per line (code, `http`, `term`, `page`), run each to check its picture, and join them with `bloodshot film`.
+- For a page, take the screenshot with your browser driver and get the areas from getBoundingClientRect(), times its device pixel ratio.
 - Read the `--text` file instead of the picture to check what an HTTP capture shows. `summary` works as its alternative text.

@@ -40,8 +40,14 @@ pub fn Drawing.svg(d: Drawing, fonts: Fonts) -> str fails { Failure } {
         for i in 0..LIGHTS.len() {
             s.body.push("<circle cx=\"${win.x0 + z.px(28) + i.to_i64() * z.px(21)}\" cy=\"${win.y0 + d.bar / 2}\" r=\"${decimal(6.5 * z.k)}\" fill=\"${css(paint.rgb(LIGHTS[i]))}\"/>\n")
         }
-        let (name, x) = d.window_title()
-        s.text(d.small, fonts, SMALL_PX * z.k, name, x, d.small.baseline(win.y0, d.bar), paint.readable(t.line_number, t.tab_bar))
+        if d.shot.address.is_empty() {
+            let (name, x) = d.window_title()
+            s.text(d.small, fonts, SMALL_PX * z.k, name, x, d.small.baseline(win.y0, d.bar), paint.readable(t.line_number, t.tab_bar))
+        } else {
+            let a = d.address()
+            s.body.push("<rect${place(a.shape)} rx=\"${a.shape.height() / 2}\" fill=\"${css(t.background)}\"/>\n")
+            for (text, x, ink) in a.words { s.text(d.small, fonts, SMALL_PX * z.k, text, x, a.base, ink) }
+        }
     }
     let oy = win.y0 + d.bar
     let below = oy + d.tab_h
@@ -117,6 +123,22 @@ priv fn Drawing.svg_gap(d: Drawing, mut s: Svg, fonts: Fonts, row: paint.Rect, t
     s.text(d.small, fonts, SMALL_PX * d.z.k, label, row.x0 + (row.width() - d.small.width(label)) / 2, d.small.baseline(row.y0, row.height()), paint.readable(t.line_number, t.gap))
 }
 
+/// A screenshot, with a veil over all but its boxes when they are in focus.
+priv fn Drawing.svg_screen(d: Drawing, mut s: Svg, pane: Pane, shot: Screen) {
+    let e = flatpng.Encoder.new(shot.width, shot.height)
+    // An encoder wants the row above too.
+    let above: Vec<u32> = Vec.filled(shot.width, 0)
+    above.append_copy(shot.pixels)
+    e.rows(above)
+    let area = paint.Rect { x0: pane.x0, y0: pane.rows[0].y0, x1: pane.x0 + shot.width.to_i64(), y1: pane.rows[0].y0 + shot.height.to_i64() }
+    s.body.push("<image${place(area)} href=\"data:image/png;base64,${std.enc.base64_str(e.finish(), .Standard)}\"/>\n")
+    if !d.shot.focus { return }
+    let path = "M${area.x0} ${area.y0}H${area.x1}V${area.y1}H${area.x0}Z"
+    let r = d.z.px(MARK_CORNER) / 2
+    for b in pane.marks { path.push("M${b.x0 + r} ${b.y0}H${b.x1 - r}l$r ${r}V${b.y1 - r}l-$r ${r}H${b.x0 + r}l-$r -${r}V${b.y0 + r}Z") }
+    s.body.push("<path d=\"$path\" fill-rule=\"evenodd\" fill=\"${css(d.shot.theme.background)}\" fill-opacity=\"${decimal(VEIL)}\"/>\n")
+}
+
 /// The rows of code, in the order [[Drawing.pane_content]] paints them.
 priv fn Drawing.svg_code(d: Drawing, mut s: Svg, fonts: Fonts, pane: Pane) {
     let t = d.shot.theme
@@ -138,13 +160,14 @@ priv fn Drawing.svg_code(d: Drawing, mut s: Svg, fonts: Fonts, pane: Pane) {
         }
     }
     let corner = z.px(MARK_CORNER)
-    for b in pane.marks { s.body.push("<rect${place(paint.Rect { x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1 })} rx=\"$corner\" fill=\"${css(t.mark_fill)}\"/>\n") }
+    if pane.screen is .Some(shot) { d.svg_screen(mut s, pane, shot) } else { for b in pane.marks { s.body.push("<rect${place(paint.Rect { x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1 })} rx=\"$corner\" fill=\"${css(t.mark_fill)}\"/>\n") } }
 
     let number_x = win.x0 + pane.gutter - z.px(GUTTER_RIGHT)
     for p in pane.rows {
         match p.row {
             .Gap(n) => d.svg_gap(mut s, fonts, paint.Rect { y0: p.y0, y1: p.y1, ..win }, gap_label(n)),
             .Cut(n) => d.svg_gap(mut s, fonts, paint.Rect { y0: p.y0, y1: p.y1, ..win }, cut_label(n)),
+            .Slice(_) => (),
             .Fold { from, to } => d.svg_gap(mut s, fonts, paint.Rect { y0: p.y0, y1: p.y1, ..win }, d.fold_text(pane, from, to)),
             .Text { line, from, to } => {
                 let l = pane.source.lines[line]
@@ -164,7 +187,7 @@ priv fn Drawing.svg_code(d: Drawing, mut s: Svg, fonts: Fonts, pane: Pane) {
                     let cell = l.cells[i]
                     // A hidden character is not even in the file.
                     if cell.code == ' ' || cell.code == REST || (p.redacted && is_redacted(pane.hidden, l.number, i)) { continue }
-                    s.glyph(d.code, fonts, px, cell.code, win.x0 + pane.code_x + (i - from).to_i64() * d.code.advance, base, paint.mix(t.ink(cell.tone), t.background, fade), fade)
+                    s.glyph(d.code, fonts, px, cell.code, win.x0 + pane.code_x + (i - from).to_i64() * d.code.advance, base, paint.mix(t.shade(cell), t.background, fade), fade)
                 }
             }
         }

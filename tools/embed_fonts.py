@@ -13,6 +13,7 @@ fonts = [
     ("pkg/jetbrains_mono/JetBrainsMono-Bold.ttf", "pkg/jetbrains_mono/data_bold.blood", "jetbrains_mono", "BOLD"),
     ("pkg/jetbrains_mono/JetBrainsMono-Italic.ttf", "pkg/jetbrains_mono/data_italic.blood", "jetbrains_mono", "ITALIC"),
     ("app/assets/SymbolsNerdFontMono-Regular.ttf", "app/icon_font_data.blood", "bloodshot", "ICONS"),
+    ("app/assets/IBMPlexSans-Medium.ttf", "app/word_font_data.blood", "bloodshot", "WORDS"),
 ]
 
 

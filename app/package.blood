@@ -3,9 +3,10 @@ Package {
     name: "bloodshot"
     version: "0.1.0"
     entry: "bloodshot.main"
-    caps: [.Fs, .Stdio, .Env, .Process]
+    caps: [.Fs, .Stdio, .Env, .Process, .Scheduler]
     deps: [
         Dep { name: "codelex" }
+        Dep { name: "flatmp4" }
         Dep { name: "flatpng" }
         Dep { name: "flatwebp" }
         Dep { name: "jetbrains_mono" }

@@ -1,0 +1,7 @@
+/// An MP4 (H.264) encoder for flat pictures that hold still, and for a camera that goes over them.
+Package {
+    name: "flatmp4"
+    version: "0.1.0"
+    caps: []
+    deps: []
+}
